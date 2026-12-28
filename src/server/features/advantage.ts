@@ -66,7 +66,6 @@ export function registerAdvantageFeatures(ctx: FeatureContext): void {
 
   app.get('/api/about', (c) => c.json(about()))
   app.get('/api/features', (c) => c.json({ features: about() }))
-  app.get('/api/health', (c) => c.json({ ok: true, time: Date.now() }))
   app.get('/api/auth/options', (c) =>
     c.json({ methods: ['email'], phoneRequired: false, emailOnly: true }),
   )

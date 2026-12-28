@@ -58,6 +58,7 @@ import {
   type MessageRow,
 } from './chats'
 import { ALL_PERMISSIONS, canPostMessage, memberCan } from './chats'
+import { checkApiAccess } from './api-access'
 import { afterNewMessage } from './message-hooks'
 import { checkChatModeration, touchLastSent } from './moderation'
 import { purgeAccount } from './account-purge'
@@ -319,6 +320,15 @@ export function createApp(deps: AppDeps) {
   const presenceTouched = new Map<string, number>()
 
   const app = new Hono()
+
+  // Every API route needs the Android app key and source. This is registered
+  // before the first route so no endpoint can skip it.
+  app.use('/api/*', async (c, next) => {
+    const denied = checkApiAccess(config, c.req.raw.headers)
+    if (denied)
+      return c.json({ error: denied.error, code: denied.code }, denied.status)
+    await next()
+  })
 
   app.get('/api/health', (c) =>
     c.json({ ok: true, database: true, storage: storage.driver }),

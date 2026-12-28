@@ -3,7 +3,13 @@ import { createSession } from '../src/server/sessions'
 import { cleanupMedia } from '../src/server/media'
 import { RateLimiter } from '../src/server/ratelimit'
 import { createPgDb } from '../src/server/db-pg'
-import { createTestContext, expectStatus, ORIGIN } from './helpers'
+import {
+  createTestContext,
+  expectStatus,
+  ORIGIN,
+  TEST_API_KEY,
+  TEST_API_SOURCE,
+} from './helpers'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Json = any
@@ -189,14 +195,16 @@ describe('auth', () => {
   test('local preview returns the code when no email provider is configured', { timeout: 20_000 }, async () => {
     const local = await createTestContext({ appOrigin: null, devCodes: true })
     local.setMailMode('logged')
+    const gateHeaders = {
+      'X-API-Key': local.config.apiKey!,
+      'X-Client-Source': local.config.apiSource,
+      'Content-Type': 'application/json',
+    }
     const response = await local.app.request(
       'http://localhost:5173/api/auth/start',
       {
         method: 'POST',
-        headers: {
-          Origin: 'http://localhost:5173',
-          'Content-Type': 'application/json',
-        },
+        headers: gateHeaders,
         body: JSON.stringify({ email: 'local@example.com' }),
       },
     )
@@ -204,18 +212,49 @@ describe('auth', () => {
     expect((await response.json()) as Json).toMatchObject({
       devCode: local.sent[0]!.code,
     })
-    const crossSite = await local.app.request(
+    const browser = await local.app.request(
       'http://localhost:5173/api/auth/start',
       {
         method: 'POST',
-        headers: {
-          Origin: 'https://foreign.example',
-          'Content-Type': 'application/json',
-        },
+        headers: { ...gateHeaders, Origin: 'http://localhost:5173' },
         body: JSON.stringify({ email: 'evil@example.com' }),
       },
     )
-    expect(crossSite.status).toBe(403)
+    expect(browser.status).toBe(403)
+  })
+
+  test('every API call needs the Android app key, source and no browser headers', async () => {
+    const health = await t.app.request(`${ORIGIN}/api/health`)
+    expect(health.status).toBe(401)
+    expect((await json(health)).code).toBe('api_key_required')
+
+    const wrongKey = await t.app.request(`${ORIGIN}/api/health`, {
+      headers: { 'X-API-Key': 'wrong', 'X-Client-Source': TEST_API_SOURCE },
+    })
+    expect(wrongKey.status).toBe(401)
+
+    const wrongSource = await t.app.request(`${ORIGIN}/api/health`, {
+      headers: { 'X-API-Key': TEST_API_KEY, 'X-Client-Source': 'web' },
+    })
+    expect(wrongSource.status).toBe(403)
+    expect((await json(wrongSource)).code).toBe('client_not_allowed')
+
+    const browser = await t.app.request(`${ORIGIN}/api/auth/start`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': TEST_API_KEY,
+        'X-Client-Source': TEST_API_SOURCE,
+        Origin: ORIGIN,
+      },
+      body: JSON.stringify({ email: 'web@example.com' }),
+    })
+    expect(browser.status).toBe(403)
+
+    expect((await t.request('/api/health')).status).toBe(200)
+    expect(
+      (await t.call('/api/auth/start', 'POST', { email: 'android@example.com' })).status,
+    ).toBe(200)
   })
 
   test('sessions work by cookie and bearer; sessions can be listed, revoked and logged out everywhere', async () => {
@@ -290,7 +329,7 @@ describe('auth', () => {
     expect((await t.api(body.token, '/api/auth/me')).status).toBe(401)
     expect((await t.api(secondBody.token, '/api/auth/me')).status).toBe(200)
 
-    // A fresh browser without a session gets a new login code (sent to the active device).
+    // A fresh device without a session gets a new login code (sent to the active device).
     await t.db.run(
       'UPDATE verification_codes SET created_at = created_at - 120000',
     )
@@ -300,7 +339,6 @@ describe('auth', () => {
           '/api/auth/start',
           'POST',
           { email: 'sess@example.com' },
-          ORIGIN,
         )
       ).status,
     ).toBe(200)

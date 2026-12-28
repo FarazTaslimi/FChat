@@ -7,6 +7,7 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { createApp } from './app'
+import { checkApiAccess } from './api-access'
 import { listChatMemberIds, listPresencePeers } from './chats'
 import { loadConfig } from './config'
 import { createPgDb } from './db-pg'
@@ -231,6 +232,13 @@ async function main(): Promise<void> {
         return
       }
       try {
+        const denied = checkApiAccess(config, {
+          get: (name) => {
+            const value = req.headers[name]
+            return Array.isArray(value) ? value[0] ?? null : value ?? null
+          },
+        })
+        if (denied) return rejectUpgrade(socket, denied.status, denied.error)
         const token =
           tokenFromHeaders(req.headers) || url.searchParams.get('token') || ''
         if (!token) return rejectUpgrade(socket, 401, 'Sign in to continue.')

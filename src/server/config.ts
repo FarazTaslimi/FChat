@@ -128,6 +128,10 @@ export type Config = {
   aiModel: string | null
   /** Delete accounts with no activity for this many days (0 = off). */
   inactivityDays: number
+  /** Shared API key for the Android app (null = API is locked). */
+  apiKey: string | null
+  /** Required value of the X-Client-Source header (default android). */
+  apiSource: string
 }
 
 function intFromEnv(
@@ -160,5 +164,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     aiApiKey: env.AI_API_KEY?.trim() || null,
     aiModel: env.AI_MODEL?.trim() || null,
     inactivityDays: intFromEnv(env, 'ACCOUNT_INACTIVITY_DAYS', 365),
+    apiKey: env.API_KEY?.trim() || null,
+    apiSource: env.API_SOURCE?.trim().toLowerCase() || 'android',
   }
 }

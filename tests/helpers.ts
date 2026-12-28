@@ -13,6 +13,8 @@ import { FakeHub } from '../src/server/realtime'
 import { LocalStorage } from '../src/server/storage'
 
 export const ORIGIN = 'https://app.example.test'
+export const TEST_API_KEY = 'test-api-key-for-android'
+export const TEST_API_SOURCE = 'android'
 
 export type SentMail = {
   to: string
@@ -50,7 +52,7 @@ export async function createTestContext(
     'test-secret',
   )
   const config: Config = {
-    ...loadConfig({}),
+    ...loadConfig({ API_KEY: TEST_API_KEY, API_SOURCE: TEST_API_SOURCE }),
     appOrigin: ORIGIN,
     devCodes: false,
     samvaApiKey: null,
@@ -83,17 +85,14 @@ export async function createTestContext(
       : path.startsWith('/')
         ? `${ORIGIN}${path}`
         : `${ORIGIN}/${path}`
+    const headers = new Headers(rest.headers)
+    headers.set('X-API-Key', TEST_API_KEY)
+    headers.set('X-Client-Source', TEST_API_SOURCE)
+    if (json !== undefined) headers.set('Content-Type', 'application/json')
     return app.request(url, {
       ...rest,
-      ...(json === undefined
-        ? {}
-        : {
-            body: JSON.stringify(json),
-            headers: {
-              'Content-Type': 'application/json',
-              ...(rest.headers as Record<string, string> | undefined),
-            },
-          }),
+      headers,
+      ...(json === undefined ? {} : { body: JSON.stringify(json) }),
     })
   }
 
@@ -101,7 +100,7 @@ export async function createTestContext(
     path: string,
     method: string,
     body?: unknown,
-    origin: string | null = ORIGIN,
+    origin: string | null = null,
   ) {
     return request(path, {
       method,
