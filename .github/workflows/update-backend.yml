@@ -1,0 +1,33 @@
+name: Update backend
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Backend zip URL
+        required: true
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Replace tree with backend zip
+        env:
+          ZIP_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          curl -fL "$ZIP_URL" -o /tmp/backend.zip
+          rm -rf /tmp/backend && mkdir -p /tmp/backend
+          unzip -q /tmp/backend.zip -d /tmp/backend
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -a /tmp/backend/. .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Add Android API key and client source gate"
+          git push origin main --force
