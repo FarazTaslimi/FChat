@@ -604,20 +604,52 @@ export function createApp(deps: AppDeps) {
       }
     | {
         ok: false
-        status: 400 | 409 | 429 | 502
+        status: 400 | 403 | 409 | 429 | 502
         error: string
+        code?: string
         retryAfter?: string
       }
 
+  type StartOptions = {
+    delivery?: 'email' | 'session'
+    password?: string
+  }
+
+  /** Reads the optional delivery choice and password from a start/resend body. */
+  function readStartOptions(
+    body: Record<string, unknown>,
+  ): { ok: true; options: StartOptions } | { ok: false; error: string } {
+    const options: StartOptions = {}
+    if (body.delivery !== undefined) {
+      if (body.delivery !== 'email' && body.delivery !== 'session')
+        return { ok: false, error: 'delivery must be email or session.' }
+      options.delivery = body.delivery
+    }
+    if (body.password !== undefined) {
+      if (
+        typeof body.password !== 'string' ||
+        body.password.length > PASSWORD_MAX_LENGTH
+      )
+      return { ok: false, error: 'Send a valid password.' }
+      options.password = body.password
+    }
+    return { ok: true, options }
+  }
+
   /**
    * The one entry for signup and login. A new email gets a signup code by
-   * email. A known email gets a login code: on an active device when one
-   * exists, by email otherwise.
+   * email. A known email gets a login code:
+   * - Default: on an active device when one exists, by email otherwise.
+   * - `delivery: "email"`: always by email.
+   * - Accounts without a password never need a password for an email code.
+   * - Accounts with a password must prove it before an email code is sent.
+   *   A code to an active device still needs no password.
    */
   async function startForRequest(
     raw: Request,
     email: string,
     requirePending: boolean,
+    options: StartOptions = {},
   ): Promise<StartOutcome> {
     const now = Date.now()
     if (requirePending) {
@@ -645,9 +677,27 @@ export function createApp(deps: AppDeps) {
         error: limit.error,
         retryAfter: String(limit.retryAfter),
       }
-    const deliverToSession = user
+    const activeDevice = user
       ? await hasActiveSession(db, user.id, now)
       : false
+    const deliverToSession =
+      user !== null && activeDevice && options.delivery !== 'email'
+    if (user && !deliverToSession && user.password_hash) {
+      if (!options.password)
+        return {
+          ok: false,
+          status: 403,
+          error: 'Enter your password to get a code by email.',
+          code: 'email_code_password_required',
+        }
+      if (!(await verifyPassword(options.password, user.password_hash)))
+        return {
+          ok: false,
+          status: 403,
+          error: 'The password is not correct.',
+          code: 'password_incorrect',
+        }
+    }
     const issued = await issueCode(email, {
       purpose: user ? 'login' : 'signup',
       user: deliverToSession ? user : null,
@@ -695,14 +745,24 @@ export function createApp(deps: AppDeps) {
     const blocked = limited(c, `auth:${clientIp(c)}`, 20, 10 * 60_000)
     if (blocked) return blocked
     const body = parseBody(await c.req.json().catch(() => null))
-    if (!body || !onlyKeys(body, ['email']))
+    if (!body || !onlyKeys(body, ['email', 'delivery', 'password']))
       return c.json({ error: 'Send an email address.' }, 400)
     const email = readEmail(body.email)
     if (!email) return c.json({ error: 'Enter a valid email address.' }, 400)
-    const outcome = await startForRequest(c.req.raw, email, false)
+    const parsed = readStartOptions(body)
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400)
+    const outcome = await startForRequest(
+      c.req.raw,
+      email,
+      false,
+      parsed.options,
+    )
     if (!outcome.ok)
       return c.json(
-        { error: outcome.error },
+        {
+          error: outcome.error,
+          ...(outcome.code ? { code: outcome.code } : {}),
+        },
         outcome.status,
         outcome.retryAfter ? { 'Retry-After': outcome.retryAfter } : undefined,
       )
@@ -713,14 +773,24 @@ export function createApp(deps: AppDeps) {
     const blocked = limited(c, `auth:${clientIp(c)}`, 20, 10 * 60_000)
     if (blocked) return blocked
     const body = parseBody(await c.req.json().catch(() => null))
-    if (!body || !onlyKeys(body, ['email']))
+    if (!body || !onlyKeys(body, ['email', 'delivery', 'password']))
       return c.json({ error: 'Send an email address.' }, 400)
     const email = readEmail(body.email)
     if (!email) return c.json({ error: 'Enter a valid email address.' }, 400)
-    const outcome = await startForRequest(c.req.raw, email, true)
+    const parsed = readStartOptions(body)
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400)
+    const outcome = await startForRequest(
+      c.req.raw,
+      email,
+      true,
+      parsed.options,
+    )
     if (!outcome.ok)
       return c.json(
-        { error: outcome.error },
+        {
+          error: outcome.error,
+          ...(outcome.code ? { code: outcome.code } : {}),
+        },
         outcome.status,
         outcome.retryAfter ? { 'Retry-After': outcome.retryAfter } : undefined,
       )

@@ -135,7 +135,8 @@ describe('auth', () => {
       { email: 'not-an-email' },
       { email: 12345 },
       { email: ['a@b.co'] },
-      { email: 'a@b.co', password: 'secret-password' },
+      { email: 'a@b.co', password: 12345678 },
+      { email: 'a@b.co', delivery: 'sms' },
       { email: 'a@b.co', admin: true },
       [],
       null,
@@ -368,6 +369,100 @@ describe('auth', () => {
     expect((await t.api(fresh.token, '/api/ws')).status).toBe(426)
   })
 
+  test('email login: no-password accounts can ask for email; password accounts must confirm the password first', async () => {
+    const plain = await t.signup('plain@example.com', 'Plain')
+    const guarded = await t.member('guarded@example.com', 'Guarded')
+    const backdateCodes = () =>
+      t.db.run('UPDATE verification_codes SET created_at = created_at - 120000')
+
+    // No-password account with an active device: default goes to the device.
+    await backdateCodes()
+    expect((await json(t.start('plain@example.com'))).deliveredTo).toBe('session')
+
+    // The same account can ask for an email code without a password.
+    await backdateCodes()
+    const mailBefore = t.sent.length
+    const plainEmail = await t.call('/api/auth/start', 'POST', {
+      email: 'plain@example.com',
+      delivery: 'email',
+    })
+    expect(plainEmail.status).toBe(200)
+    expect((await json(plainEmail)).deliveredTo).toBe('email')
+    expect(t.sent.length).toBe(mailBefore + 1)
+    expect(t.sent.at(-1)!.to).toBe('plain@example.com')
+
+    // Password account with an active device: default still goes to the device.
+    await backdateCodes()
+    expect((await json(t.start('guarded@example.com'))).deliveredTo).toBe('session')
+
+    // Email delivery now needs the password.
+    await backdateCodes()
+    const noPassword = await t.call('/api/auth/start', 'POST', {
+      email: 'guarded@example.com',
+      delivery: 'email',
+    })
+    expect(noPassword.status).toBe(403)
+    expect((await json(noPassword)).code).toBe('email_code_password_required')
+
+    const wrongPassword = await t.call('/api/auth/start', 'POST', {
+      email: 'guarded@example.com',
+      delivery: 'email',
+      password: 'wrong-password',
+    })
+    expect(wrongPassword.status).toBe(403)
+    expect((await json(wrongPassword)).code).toBe('password_incorrect')
+
+    await backdateCodes()
+    const guardedMailBefore = t.sent.length
+    const guardedEmail = await t.call('/api/auth/start', 'POST', {
+      email: 'guarded@example.com',
+      delivery: 'email',
+      password: 'long-enough',
+    })
+    expect(guardedEmail.status).toBe(200)
+    expect((await json(guardedEmail)).deliveredTo).toBe('email')
+    expect(t.sent.length).toBe(guardedMailBefore + 1)
+    expect(t.sent.at(-1)!.to).toBe('guarded@example.com')
+
+    // Resend to email also needs the password.
+    await backdateCodes()
+    expect(
+      (
+        await t.call('/api/auth/resend', 'POST', {
+          email: 'guarded@example.com',
+          delivery: 'email',
+        })
+      ).status,
+    ).toBe(403)
+    await backdateCodes()
+    const resent = await t.call('/api/auth/resend', 'POST', {
+      email: 'guarded@example.com',
+      delivery: 'email',
+      password: 'long-enough',
+    })
+    expect(resent.status).toBe(200)
+    expect((await json(resent)).deliveredTo).toBe('email')
+
+    // With no active device, the default email code also needs the password.
+    await t.api(guarded.token, '/api/auth/logout-all', 'POST')
+    await backdateCodes()
+    const locked = await t.call('/api/auth/start', 'POST', {
+      email: 'guarded@example.com',
+    })
+    expect(locked.status).toBe(403)
+    expect((await json(locked)).code).toBe('email_code_password_required')
+    await backdateCodes()
+    const unlocked = await t.call('/api/auth/start', 'POST', {
+      email: 'guarded@example.com',
+      password: 'long-enough',
+    })
+    expect(unlocked.status).toBe(200)
+    expect((await json(unlocked)).deliveredTo).toBe('email')
+    const freshLogin = await t.verify('guarded@example.com', t.sent.at(-1)!.code)
+    expect(freshLogin.status).toBe(200)
+    expect((await json(freshLogin)).created).toBe(false)
+  })
+
   test('password: set once, gate other chats, change it, and reset it by email code', async () => {
     const gate = await t.signup('gate@example.com', 'Gate User')
     const other = await t.member('other@example.com', 'Other User')
@@ -438,11 +533,16 @@ describe('auth', () => {
     const before = t.sent.length
     expect((await t.call('/api/auth/password/reset/start', 'POST', { email: 'nobody@example.com' })).status).toBe(200)
     expect(t.sent.length).toBe(before)
-    // Login after reset uses email because all sessions are gone.
+    // Login after reset uses email because all sessions are gone. The new
+    // password must be sent because this account has a password.
     await t.db.run(
       'UPDATE verification_codes SET created_at = created_at - 120000',
     )
-    const carolLogin = await t.start('carol@example.com')
+    expect((await t.start('carol@example.com')).status).toBe(403)
+    const carolLogin = await t.call('/api/auth/start', 'POST', {
+      email: 'carol@example.com',
+      password: 'carol-new-pass-1',
+    })
     expect((await json(carolLogin)).deliveredTo).toBe('email')
     const carolBody = await json(
       await t.verify('carol@example.com', t.sent.at(-1)!.code),
