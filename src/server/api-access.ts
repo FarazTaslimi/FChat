@@ -10,7 +10,7 @@ export type ApiAccessError = {
   code: string
 }
 
-// Browsers send these headers. Native Android HTTP clients do not.
+// Browsers send these headers. Native app HTTP clients do not.
 const BROWSER_HEADERS = [
   'origin',
   'referer',
@@ -26,7 +26,7 @@ function sameValue(left: string, right: string): boolean {
 }
 
 /**
- * Checks that a request comes from the FChat Android app with the API key.
+ * Checks that a request comes from a supported FChat app with the API key.
  * Returns null when access is allowed.
  */
 export function checkApiAccess(
@@ -44,7 +44,7 @@ export function checkApiAccess(
     if (headers.get(name)) {
       return {
         status: 403,
-        error: 'This API is only for the FChat Android app.',
+        error: 'This API is only for the FChat Android and Windows apps.',
         code: 'client_not_allowed',
       }
     }
@@ -58,10 +58,10 @@ export function checkApiAccess(
     }
   }
   const source = headers.get(API_SOURCE_HEADER)?.trim().toLowerCase()
-  if (!source || !sameValue(source, config.apiSource)) {
+  if (!source || !config.apiSources.some((allowed) => sameValue(source, allowed))) {
     return {
       status: 403,
-      error: 'This API is only for the FChat Android app.',
+      error: 'This API is only for the FChat Android and Windows apps.',
       code: 'client_not_allowed',
     }
   }

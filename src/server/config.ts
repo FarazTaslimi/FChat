@@ -128,10 +128,12 @@ export type Config = {
   aiModel: string | null
   /** Delete accounts with no activity for this many days (0 = off). */
   inactivityDays: number
-  /** Shared API key for the Android app (null = API is locked). */
+  /** Shared API key for the apps (null = API is locked). */
   apiKey: string | null
-  /** Required value of the X-Client-Source header (default android). */
+  /** Main value of the X-Client-Source header (default android). */
   apiSource: string
+  /** All accepted X-Client-Source values (android and windows by default). */
+  apiSources: string[]
 }
 
 function intFromEnv(
@@ -145,8 +147,18 @@ function intFromEnv(
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback
 }
 
+export function apiSourcesFromEnv(env: NodeJS.ProcessEnv, apiSource: string): string[] {
+  const values = new Set<string>([apiSource, 'windows'])
+  for (const item of (env.API_SOURCES ?? '').split(',')) {
+    const value = item.trim().toLowerCase()
+    if (value) values.add(value)
+  }
+  return [...values]
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const appOrigin = env.APP_ORIGIN?.trim() || null
+  const apiSource = env.API_SOURCE?.trim().toLowerCase() || 'android'
   return {
     appOrigin,
     mediaTtlDays: intFromEnv(env, 'MEDIA_TTL_DAYS', 30),
@@ -165,6 +177,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     aiModel: env.AI_MODEL?.trim() || null,
     inactivityDays: intFromEnv(env, 'ACCOUNT_INACTIVITY_DAYS', 365),
     apiKey: env.API_KEY?.trim() || null,
-    apiSource: env.API_SOURCE?.trim().toLowerCase() || 'android',
+    apiSource,
+    apiSources: apiSourcesFromEnv(env, apiSource),
   }
 }
