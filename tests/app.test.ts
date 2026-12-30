@@ -129,6 +129,41 @@ describe('auth', () => {
     expect((await t.resend('nobody@example.com')).status).toBe(400)
   })
 
+  test('code cooldown is per delivery method', async () => {
+    await t.signup('cooldown@example.com', 'Cooldown')
+    await t.db.run(
+      'UPDATE verification_codes SET created_at = created_at - 120000',
+    )
+    // An email code starts the cooldown for email delivery only.
+    const email = await t.call('/api/auth/start', 'POST', {
+      email: 'cooldown@example.com',
+      delivery: 'email',
+    })
+    expect(email.status).toBe(200)
+    expect((await json(email)).deliveredTo).toBe('email')
+
+    // Session delivery has its own cooldown and is not blocked by the email one.
+    const first = await t.start('cooldown@example.com')
+    expect(first.status).toBe(200)
+    expect((await json(first)).deliveredTo).toBe('session')
+
+    // The same method again has a 1-minute cooldown with code and wait seconds.
+    const again = await t.start('cooldown@example.com')
+    expect(again.status).toBe(429)
+    const againBody = await json(again)
+    expect(againBody.code).toBe('code_cooldown')
+    expect(againBody.retryAfter).toBeGreaterThan(0)
+    expect(again.headers.get('retry-after')).toBeTruthy()
+
+    // The email cooldown from the first request is still running too.
+    const emailAgain = await t.call('/api/auth/start', 'POST', {
+      email: 'cooldown@example.com',
+      delivery: 'email',
+    })
+    expect(emailAgain.status).toBe(429)
+    expect((await json(emailAgain)).code).toBe('code_cooldown')
+  })
+
   test('rejects bad input, foreign or missing origins, failed mail and oversized bodies', async () => {
     for (const body of [
       {},

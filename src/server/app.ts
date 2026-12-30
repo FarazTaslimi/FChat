@@ -479,13 +479,19 @@ export function createApp(deps: AppDeps) {
 
   /* ------------------------------------------------------------- Auth */
 
+  /**
+   * The 1-minute cooldown applies per email and delivery method: a code just
+   * sent to an active device does not block asking for one by email, and the
+   * other way round. The hourly cap stays per email.
+   */
   async function checkSendLimit(
     email: string,
     now: number,
-  ): Promise<{ error: string; retryAfter: number } | null> {
+    delivery: 'email' | 'session' = 'email',
+  ): Promise<{ error: string; retryAfter: number; code: string } | null> {
     const latest = await db.one<{ created_at: number }>(
-      'SELECT created_at FROM verification_codes WHERE email = $1 ORDER BY created_at DESC LIMIT 1',
-      [email],
+      'SELECT created_at FROM verification_codes WHERE email = $1 AND delivery = $2 ORDER BY created_at DESC LIMIT 1',
+      [email, delivery],
     )
     if (latest && now - latest.created_at < CODE_COOLDOWN_MS) {
       const retryAfter = Math.ceil(
@@ -494,6 +500,7 @@ export function createApp(deps: AppDeps) {
       return {
         error: `Wait ${retryAfter} seconds before you request another code.`,
         retryAfter,
+        code: 'code_cooldown',
       }
     }
     const recent = await db.one<{ count: number }>(
@@ -504,6 +511,7 @@ export function createApp(deps: AppDeps) {
       return {
         error: 'Too many codes requested. Please try again later.',
         retryAfter: 3600,
+        code: 'too_many_codes',
       }
     return null
   }
@@ -608,6 +616,7 @@ export function createApp(deps: AppDeps) {
         error: string
         code?: string
         retryAfter?: string
+        retryAfterSeconds?: number
       }
 
   type StartOptions = {
@@ -669,19 +678,25 @@ export function createApp(deps: AppDeps) {
       if (current?.user.id === user.id)
         return { ok: false, status: 409, error: 'You are already logged in.' }
     }
-    const limit = await checkSendLimit(email, now)
-    if (limit)
-      return {
-        ok: false,
-        status: 429,
-        error: limit.error,
-        retryAfter: String(limit.retryAfter),
-      }
     const activeDevice = user
       ? await hasActiveSession(db, user.id, now)
       : false
     const deliverToSession =
       user !== null && activeDevice && options.delivery !== 'email'
+    const limit = await checkSendLimit(
+      email,
+      now,
+      deliverToSession ? 'session' : 'email',
+    )
+    if (limit)
+      return {
+        ok: false,
+        status: 429,
+        error: limit.error,
+        code: limit.code,
+        retryAfter: String(limit.retryAfter),
+        retryAfterSeconds: limit.retryAfter,
+      }
     if (user && !deliverToSession && user.password_hash) {
       if (!options.password)
         return {
@@ -704,7 +719,12 @@ export function createApp(deps: AppDeps) {
     })
     return issued.ok
       ? { ok: true, body: issued.body }
-      : { ok: false, status: 502, error: issued.error }
+      : {
+          ok: false,
+          status: 502,
+          error: issued.error,
+          code: 'email_send_failed',
+        }
   }
 
   /** Checks a pending code and counts a wrong attempt. */
@@ -762,6 +782,9 @@ export function createApp(deps: AppDeps) {
         {
           error: outcome.error,
           ...(outcome.code ? { code: outcome.code } : {}),
+          ...(outcome.retryAfterSeconds
+            ? { retryAfter: outcome.retryAfterSeconds }
+            : {}),
         },
         outcome.status,
         outcome.retryAfter ? { 'Retry-After': outcome.retryAfter } : undefined,
@@ -790,6 +813,9 @@ export function createApp(deps: AppDeps) {
         {
           error: outcome.error,
           ...(outcome.code ? { code: outcome.code } : {}),
+          ...(outcome.retryAfterSeconds
+            ? { retryAfter: outcome.retryAfterSeconds }
+            : {}),
         },
         outcome.status,
         outcome.retryAfter ? { 'Retry-After': outcome.retryAfter } : undefined,
