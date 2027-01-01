@@ -298,7 +298,7 @@ async function main(): Promise<void> {
       .then((count) => {
         if (count > 0) console.log(`[maintenance] Removed ${count} inactive account(s).`)
       })
-      .catch((error) => console.error('[inactive purge failed:', error))
+      .catch((error) => console.error('[maintenance] Inactive purge failed:', error))
   }
   const inactiveTimer = setInterval(runInactivePurge, 60 * 60_000)
   inactiveTimer.unref()
