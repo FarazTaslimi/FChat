@@ -60,6 +60,14 @@ export function registerAdvantageFeatures(ctx: FeatureContext): void {
         available: Boolean(core.config.fcmServiceAccount),
         free: true,
       },
+      turn: {
+        available: Boolean(
+          core.config.turnUrl &&
+            (core.config.turnSecret ||
+              (core.config.turnUsername && core.config.turnCredential)),
+        ),
+      },
+      qrLogin: true,
       e2eeAlgorithms: ['x25519-aes256-gcm', 'x25519-chacha20-poly1305'],
     }
   }

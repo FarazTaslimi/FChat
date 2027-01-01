@@ -80,7 +80,7 @@ export type UserSearchResult = {
   users: UserSearchItem[]
 }
 
-export type ChatKind = 'fchat' | 'direct' | 'group' | 'channel' | 'saved'
+export type ChatKind = 'fchat' | 'direct' | 'group' | 'channel' | 'saved' | 'secret'
 export type NotifyLevel = 'all' | 'mentions' | 'none'
 export type ChatPermission =
   | 'post'
@@ -104,6 +104,12 @@ export type FolderRule = {
 }
 export type ChatVisibility = 'private' | 'public'
 export type ChatRole = 'owner' | 'admin' | 'member'
+export type DefaultMemberPermissions = {
+  canSendMessages: boolean
+  canSendMedia: boolean
+  canSendPolls: boolean
+  canAddMembers: boolean
+}
 export type ChatPeer = {
   id: string
   displayName: string | null
@@ -111,7 +117,11 @@ export type ChatPeer = {
   lastSeenAt: number | null
   /** The peer's read pointer in this direct chat (read receipt). */
   lastReadAt: number | null
+  /** The peer's delivered pointer in this direct chat (delivery receipt). */
+  lastDeliveredAt: number | null
   avatarUrl: string | null
+  hasNewStories?: boolean
+  storyRingColor?: string | null
 }
 export type Chat = {
   id: string
@@ -141,6 +151,8 @@ export type Chat = {
   joinApproval: boolean
   autoDeleteSeconds: number
   permissions: ChatPermission[]
+  defaultPermissions: DefaultMemberPermissions | null
+  allowedReactions: string[] | null
   customTitle: string | null
   peer: ChatPeer | null
   avatarUrl: string | null
@@ -168,6 +180,7 @@ export type ChatMembersResult = {
 export type ChatRead = {
   userId: string
   lastReadAt: number
+  lastDeliveredAt?: number
 }
 export type SearchMessage = {
   id: string
@@ -230,6 +243,13 @@ export type MessageKind =
   | 'document'
   | 'sticker'
   | 'poll'
+  | 'location'
+export type LocationInfo = {
+  lat: number
+  lng: number
+  title: string | null
+  liveUntil: number | null
+}
 export type MediaKind =
   | 'photo'
   | 'voice'
@@ -278,6 +298,8 @@ export type MediaInfo = {
   height: number | null
   /** Short-lived download link. null when the file expired or is not ready. */
   url: string | null
+  /** Tiny preview thumbnail URL when available. */
+  thumbnailUrl: string | null
   /** true when the media was deleted or passed its expiry time. */
   expired: boolean
   expiresAt: number | null
@@ -319,6 +341,14 @@ export type Message = {
   replyMarkup: unknown
   discussionMessageId: string | null
   editsCount: number
+  /** Unique view count for channel posts. */
+  viewsCount: number
+  /** True for disappearing view-once media messages. */
+  viewOnce: boolean
+  /** Timestamp when a view-once message was opened by a peer. */
+  viewedAt: number | null
+  /** Location payload for kind = "location". */
+  location: LocationInfo | null
   /** End-to-end encryption envelope. The server stores it and cannot read it. */
   e2ee?: unknown
 }

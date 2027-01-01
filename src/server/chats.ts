@@ -8,8 +8,10 @@ import type {
   ChatRole,
   ChatVisibility,
   Contact,
+  DefaultMemberPermissions,
   DiscoverItem,
   LinkPreview,
+  LocationInfo,
   Message,
   MessageKind,
   MessageReply,
@@ -96,6 +98,8 @@ export type ChatRow = {
   discussion_chat_id: string | null
   welcome_message: string | null
   auto_delete_seconds: number
+  allowed_reactions: string | null
+  default_permissions: string | null
   created_at: number
   updated_at: number
 }
@@ -125,6 +129,10 @@ export type MessageRow = {
   discussion_message_id: string | null
   channel_post_id: string | null
   e2ee: string | null
+  view_once: boolean
+  viewed_at: number | null
+  views_count: number
+  location: string | null
   created_at: number
   edits_count?: number
 }
@@ -133,6 +141,7 @@ export type Membership = {
   chat: ChatRow
   role: ChatRole
   lastReadAt: number
+  lastDeliveredAt: number
   muted: boolean
   mutedUntil: number | null
   archived: boolean
@@ -146,9 +155,9 @@ export type Membership = {
 }
 
 export const CHAT_COLUMNS =
-  'id, user_id, kind, name, visibility, direct_key, avatar_media_id, username, description, rules, slow_mode_seconds, join_approval, is_forum, discussion_chat_id, welcome_message, auto_delete_seconds, created_at, updated_at'
+  'id, user_id, kind, name, visibility, direct_key, avatar_media_id, username, description, rules, slow_mode_seconds, join_approval, is_forum, discussion_chat_id, welcome_message, auto_delete_seconds, allowed_reactions, default_permissions, created_at, updated_at'
 export const MESSAGE_COLUMNS =
-  'seq, id, chat_id, sender, sender_id, kind, body, media_id, reply_to_id, client_id, forwarded_from_id, pinned_at, pinned_by, edited_at, deleted_at, expires_at, silent, topic_id, poll_id, preview, reply_markup, discussion_message_id, channel_post_id, e2ee, created_at'
+  'seq, id, chat_id, sender, sender_id, kind, body, media_id, reply_to_id, client_id, forwarded_from_id, pinned_at, pinned_by, edited_at, deleted_at, expires_at, silent, topic_id, poll_id, preview, reply_markup, discussion_message_id, channel_post_id, e2ee, view_once, viewed_at, views_count, location, created_at'
 export const MESSAGE_MEDIA_KINDS: MessageKind[] = [
   'photo',
   'voice',
@@ -158,6 +167,40 @@ export const MESSAGE_MEDIA_KINDS: MessageKind[] = [
   'document',
   'sticker',
 ]
+
+export const DEFAULT_MEMBER_PERMISSIONS: DefaultMemberPermissions = {
+  canSendMessages: true,
+  canSendMedia: true,
+  canSendPolls: true,
+  canAddMembers: true,
+}
+
+export function parseDefaultPermissions(value: string | null): DefaultMemberPermissions | null {
+  if (!value) return null
+  try {
+    const parsed = JSON.parse(value) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object') return null
+    return {
+      canSendMessages: parsed.canSendMessages !== false,
+      canSendMedia: parsed.canSendMedia !== false,
+      canSendPolls: parsed.canSendPolls !== false,
+      canAddMembers: parsed.canAddMembers !== false,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function parseAllowedReactions(value: string | null): string[] | null {
+  if (!value) return null
+  try {
+    const parsed = JSON.parse(value)
+    if (!Array.isArray(parsed)) return null
+    return parsed.filter((item): item is string => typeof item === 'string' && item.length > 0)
+  } catch {
+    return null
+  }
+}
 
 export const ADMIN_DEFAULT_PERMISSIONS: ChatPermission[] = [
   'post',
@@ -207,6 +250,8 @@ type ChatItemRow = {
   is_forum: boolean
   join_approval: boolean
   auto_delete_seconds: number
+  allowed_reactions: string | null
+  default_permissions: string | null
   updated_at: number
   role: ChatRole
   muted: boolean
@@ -324,7 +369,9 @@ async function finishChatItems(
   rows: ChatItemRow[],
   now: number,
 ): Promise<Chat[]> {
-  const directIds = rows.filter((row) => row.kind === 'direct').map((r) => r.id)
+  const directIds = rows
+    .filter((row) => row.kind === 'direct' || row.kind === 'secret')
+    .map((r) => r.id)
   const peers = new Map<string, ChatPeer>()
   const avatarCache = new Map<string, string | null>()
   const avatarUrl = async (mediaId: string | null) => {
@@ -344,10 +391,12 @@ async function finishChatItems(
       last_seen_at: number | null
       avatar_media_id: string | null
       peer_last_read_at: number
+      peer_last_delivered_at: number
     }>(
       `SELECT cm.chat_id, u.id, COALESCE(u.display_name, b.name) AS display_name,
               COALESCE(u.username, b.username) AS username, u.last_seen_at,
-              u.avatar_media_id, cm.last_read_at AS peer_last_read_at
+              u.avatar_media_id, cm.last_read_at AS peer_last_read_at,
+              cm.last_delivered_at AS peer_last_delivered_at
        FROM chat_members cm
        LEFT JOIN users u ON u.id = cm.user_id
        LEFT JOIN bots b ON b.id = cm.user_id
@@ -355,24 +404,76 @@ async function finishChatItems(
          AND (u.id IS NOT NULL OR b.id IS NOT NULL)`,
       [directIds, viewerId],
     )
+    const peerIds = [...new Set(result.map((r) => r.id))]
+    const storyRingMap = new Map<string, { hasNew: boolean; color: string | null }>()
+    if (peerIds.length > 0) {
+      const stories = await core.db.query<{
+        id: string
+        user_id: string
+        audience: string
+        viewed: boolean
+        in_contacts: boolean
+        in_close_friends: boolean
+        in_selected: boolean
+        is_hidden: boolean
+      }>(
+        `SELECT s.id, s.user_id, s.audience,
+           EXISTS(SELECT 1 FROM story_views sv WHERE sv.story_id = s.id AND sv.user_id = $2) AS viewed,
+           EXISTS(SELECT 1 FROM contacts c WHERE c.owner_id = s.user_id AND c.contact_id = $2) AS in_contacts,
+           EXISTS(SELECT 1 FROM close_friends cf WHERE cf.owner_id = s.user_id AND cf.user_id = $2) AS in_close_friends,
+           EXISTS(SELECT 1 FROM story_allowed sa WHERE sa.story_id = s.id AND sa.user_id = $2) AS in_selected,
+           EXISTS(SELECT 1 FROM story_hidden sh WHERE sh.story_id = s.id AND sh.user_id = $2) AS is_hidden
+         FROM stories s
+         WHERE s.user_id = ANY($1::text[])
+           AND s.deleted_at IS NULL
+           AND s.expires_at > $3`,
+        [peerIds, viewerId, now],
+      )
+      for (const s of stories) {
+        if (s.is_hidden) continue
+        const canSee =
+          s.audience === 'public' ||
+          (s.audience === 'contacts' && Boolean(s.in_contacts)) ||
+          (s.audience === 'close_friends' && Boolean(s.in_close_friends)) ||
+          (s.audience === 'selected' && Boolean(s.in_selected))
+        if (!canSee || s.viewed) continue
+        const existing = storyRingMap.get(s.user_id)
+        const isClose = s.audience === 'close_friends'
+        if (!existing) {
+          storyRingMap.set(s.user_id, {
+            hasNew: true,
+            color: isClose ? '#22c55e' : '#3b82f6',
+          })
+        } else if (isClose) {
+          existing.color = '#22c55e'
+        }
+      }
+    }
     for (const row of result) {
+      const ring = storyRingMap.get(row.id)
       peers.set(row.chat_id, {
         id: row.id,
         displayName: row.display_name,
         username: row.username,
         lastSeenAt: row.last_seen_at,
         lastReadAt: row.peer_last_read_at,
+        lastDeliveredAt: Number(row.peer_last_delivered_at ?? 0),
         avatarUrl: await avatarUrl(row.avatar_media_id),
+        hasNewStories: ring?.hasNew ?? false,
+        storyRingColor: ring?.color ?? null,
       })
     }
   }
   const chats: Chat[] = []
   for (const row of rows) {
-    const peer = row.kind === 'direct' ? (peers.get(row.id) ?? null) : null
+    const peer =
+      row.kind === 'direct' || row.kind === 'secret'
+        ? (peers.get(row.id) ?? null)
+        : null
     const deletedLast =
       row.last_message_at !== null && row.last_message_deleted_at !== null
     const baseName =
-      row.kind === 'direct'
+      row.kind === 'direct' || row.kind === 'secret'
         ? (peer?.displayName ?? 'User')
         : row.kind === SAVED_KIND
           ? SAVED_NAME
@@ -409,6 +510,8 @@ async function finishChatItems(
       permissions: row.role === 'owner'
         ? []
         : parsePermissions(row.permissions ?? null),
+      defaultPermissions: parseDefaultPermissions(row.default_permissions ?? null),
+      allowedReactions: parseAllowedReactions(row.allowed_reactions ?? null),
       customTitle: row.custom_title ?? null,
       peer,
       avatarUrl: row.avatar_media_id ? await avatarUrl(row.avatar_media_id) : null,
@@ -419,7 +522,8 @@ async function finishChatItems(
 
 const CHAT_ITEM_SELECT = `SELECT c.id, c.kind, c.name, c.visibility, c.user_id AS owner_id,
   c.avatar_media_id, c.username, c.description, c.rules, c.slow_mode_seconds, c.is_forum,
-  c.join_approval, c.auto_delete_seconds, c.updated_at, cm.role, cm.muted, cm.muted_until,
+  c.join_approval, c.auto_delete_seconds, c.allowed_reactions, c.default_permissions, c.updated_at,
+  cm.role, cm.muted, cm.muted_until,
   cm.notify_level, cm.archived, cm.pinned, cm.pinned_at, cm.permissions, cm.custom_title,
   (SELECT COUNT(*) FROM chat_members x WHERE x.chat_id = c.id) AS member_count,
   (SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.id AND m.created_at > cm.last_read_at AND m.sender_id != $1 AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > $3)) AS unread_count,
@@ -480,6 +584,7 @@ export async function getMembership(
     ChatRow & {
       role: ChatRole
       last_read_at: number
+      last_delivered_at: number
       muted: boolean
       muted_until: number | null
       archived: boolean
@@ -495,7 +600,7 @@ export async function getMembership(
     `SELECT ${CHAT_COLUMNS
       .split(', ')
       .map((column) => `c.${column}`)
-      .join(', ')}, cm.role, cm.last_read_at, cm.muted, cm.muted_until,
+      .join(', ')}, cm.role, cm.last_read_at, cm.last_delivered_at, cm.muted, cm.muted_until,
        cm.archived, cm.pinned, cm.pinned_at, cm.notify_level, cm.permissions,
        cm.custom_title, cm.restricted_until, cm.last_sent_at
      FROM chat_members cm JOIN chats c ON c.id = cm.chat_id
@@ -521,11 +626,14 @@ export async function getMembership(
       discussion_chat_id: row.discussion_chat_id ?? null,
       welcome_message: row.welcome_message ?? null,
       auto_delete_seconds: Number(row.auto_delete_seconds ?? 0),
+      allowed_reactions: row.allowed_reactions ?? null,
+      default_permissions: row.default_permissions ?? null,
       created_at: row.created_at,
       updated_at: row.updated_at,
     },
     role: row.role,
     lastReadAt: row.last_read_at,
+    lastDeliveredAt: Number(row.last_delivered_at ?? 0),
     muted: Boolean(row.muted),
     mutedUntil: row.muted_until ?? null,
     archived: Boolean(row.archived),
@@ -718,11 +826,13 @@ async function hydrateMessages(
               count: value.count,
               mine: value.mine,
             }))
-            .sort(
-              (a, b) =>
-                REACTION_EMOJIS.indexOf(a.emoji) -
-                REACTION_EMOJIS.indexOf(b.emoji),
-            )
+            .sort((a, b) => {
+              const ai = REACTION_EMOJIS.indexOf(a.emoji)
+              const bi = REACTION_EMOJIS.indexOf(b.emoji)
+              const sa = ai === -1 ? 9999 : ai
+              const sb = bi === -1 ? 9999 : bi
+              return sa !== sb ? sa - sb : a.emoji.localeCompare(b.emoji)
+            })
         : []
     const mediaRow = deleted ? undefined : mediaByMessage.get(row.id)
     messages.push({
@@ -755,6 +865,10 @@ async function hydrateMessages(
       discussionMessageId: row.discussion_message_id ?? null,
       editsCount: row.edits_count ?? 0,
       e2ee: deleted ? null : parseJsonValue(row.e2ee),
+      viewsCount: Number(row.views_count ?? 0),
+      viewOnce: Boolean(row.view_once),
+      viewedAt: row.viewed_at ?? null,
+      location: deleted ? null : (parseJsonValue(row.location) as LocationInfo | null),
     })
   }
   return messages
@@ -857,8 +971,12 @@ export async function getChatMessages(
     )
     row.edits_count = Number(edits?.count ?? 0)
   }
-  const readRows = await core.db.query<{ user_id: string; last_read_at: number }>(
-    'SELECT user_id, last_read_at FROM chat_members WHERE chat_id = $1',
+  const readRows = await core.db.query<{
+    user_id: string
+    last_read_at: number
+    last_delivered_at: number
+  }>(
+    'SELECT user_id, last_read_at, last_delivered_at FROM chat_members WHERE chat_id = $1',
     [chatId],
   )
   return {
@@ -867,6 +985,7 @@ export async function getChatMessages(
     reads: readRows.map((row) => ({
       userId: row.user_id,
       lastReadAt: row.last_read_at,
+      lastDeliveredAt: Number(row.last_delivered_at ?? 0),
     })),
     hasMore,
   }
@@ -910,6 +1029,8 @@ export type SendMessageInput = {
   discussionMessageId?: string | null
   channelPostId?: string | null
   e2ee?: string | null
+  viewOnce?: boolean
+  location?: string | null
 }
 
 export async function sendMessage(
@@ -930,8 +1051,8 @@ export async function sendMessage(
   try {
     await core.db.transaction(async (tx) => {
       await tx.run(
-        `INSERT INTO messages (id, chat_id, sender, sender_id, kind, body, media_id, reply_to_id, client_id, forwarded_from_id, created_at, expires_at, silent, topic_id, poll_id, preview, reply_markup, discussion_message_id, channel_post_id, e2ee)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
+        `INSERT INTO messages (id, chat_id, sender, sender_id, kind, body, media_id, reply_to_id, client_id, forwarded_from_id, created_at, expires_at, silent, topic_id, poll_id, preview, reply_markup, discussion_message_id, channel_post_id, e2ee, view_once, location)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
         [
           id,
           chat.id,
@@ -953,6 +1074,8 @@ export async function sendMessage(
           input.discussionMessageId ?? null,
           input.channelPostId ?? null,
           input.e2ee ?? null,
+          Boolean(input.viewOnce),
+          input.location ?? null,
         ],
       )
       if (input.pollId) {
@@ -1450,6 +1573,30 @@ export async function createGroupOrChannel(
   return id
 }
 
+/** Creates a secret chat between two users (never collides with direct_key). */
+export async function createSecretChat(
+  db: Db,
+  ownerId: string,
+  targetId: string,
+  autoDeleteSeconds = 0,
+  now = Date.now(),
+): Promise<string> {
+  const id = crypto.randomUUID()
+  await db.transaction(async (tx) => {
+    await tx.run(
+      `INSERT INTO chats (id, user_id, kind, name, auto_delete_seconds, created_at, updated_at)
+       VALUES ($1, $2, 'secret', '', $3, $4, $5)`,
+      [id, ownerId, autoDeleteSeconds, now, now],
+    )
+    await tx.run(
+      `INSERT INTO chat_members (chat_id, user_id, role, joined_at, last_read_at)
+       VALUES ($1, $2, 'member', $4, $4), ($1, $3, 'member', $4, $4)`,
+      [id, ownerId, targetId, now],
+    )
+  })
+  return id
+}
+
 /** Returns false when the user is already a member. */
 export async function addChatMember(
   db: Db,
@@ -1542,6 +1689,8 @@ export async function updateChatRow(
     discussion_chat_id?: string | null
     welcome_message?: string | null
     auto_delete_seconds?: number
+    allowed_reactions?: string | null
+    default_permissions?: string | null
   },
   now = Date.now(),
 ): Promise<void> {
@@ -1569,6 +1718,10 @@ export async function updateChatRow(
     add('welcome_message', fields.welcome_message)
   if (fields.auto_delete_seconds !== undefined)
     add('auto_delete_seconds', fields.auto_delete_seconds)
+  if (fields.allowed_reactions !== undefined)
+    add('allowed_reactions', fields.allowed_reactions)
+  if (fields.default_permissions !== undefined)
+    add('default_permissions', fields.default_permissions)
   if (sets.length === 0) return
   await db.run(
     `UPDATE chats SET ${sets.join(', ')}, updated_at = $2 WHERE id = $1`,
@@ -1590,6 +1743,10 @@ export async function deleteChatData(
   await core.db.transaction(async (tx) => {
     await tx.run(
       `DELETE FROM reactions WHERE message_id IN (${messageIds})`,
+      [chatId],
+    )
+    await tx.run(
+      `DELETE FROM message_views WHERE message_id IN (${messageIds})`,
       [chatId],
     )
     await tx.run(

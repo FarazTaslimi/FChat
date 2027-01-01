@@ -2,6 +2,8 @@ import {
   addChatMember,
   canPostMessage,
   createGroupOrChannel,
+  createSecretChat,
+  DEFAULT_MEMBER_PERMISSIONS,
   deleteMessageById,
   FCHAT_KIND,
   getChatItem,
@@ -11,9 +13,12 @@ import {
   getMessageRow,
   isBlockedBetween,
   isChatBanned,
+  isContact,
   listChatMemberIds,
   listChats,
   memberCan,
+  parseAllowedReactions,
+  parseDefaultPermissions,
   parsePermissions,
   sendMessage,
   setMessagePinned,
@@ -23,6 +28,7 @@ import {
   type Membership,
 } from '../chats'
 import type { ChatPermission } from '../../shared/types'
+import { releaseMediaIfUnused } from '../media'
 import type { FeatureContext } from '../feature-context'
 import {
   cleanOptionalText,
@@ -135,6 +141,175 @@ export function registerChatFeatures(ctx: FeatureContext): void {
     return c.json({ ok: true, notifyLevel: body.level })
   })
 
+  /* ------------------------------------------------ Secret chats / history / delivery / screenshots */
+  app.post('/api/chats/secret', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const blocked = ctx.limited(c, `secret:${session.user.id}`, 30, 60_000)
+    if (blocked) return blocked
+    const body = parseBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['userId', 'ttlSeconds']) || !isId(body.userId))
+      return c.json({ error: 'Send a valid user.' }, 400)
+    if (body.userId === session.user.id)
+      return c.json({ error: 'You cannot start a secret chat with yourself.' }, 400)
+    let ttlSeconds = 0
+    if (body.ttlSeconds !== undefined && body.ttlSeconds !== null) {
+      const parsed = readInt(body.ttlSeconds, 0, 31 * 24 * 60 * 60)
+      if (parsed === null)
+        return c.json({ error: 'Send a valid self-destruct timer.' }, 400)
+      ttlSeconds = parsed
+    }
+    const target = await db.one<{ id: string; dm_policy: string }>(
+      'SELECT id, dm_policy FROM users WHERE id = $1',
+      [body.userId],
+    )
+    if (!target) return c.json({ error: 'User not found.' }, 404)
+    if (await isBlockedBetween(db, session.user.id, target.id))
+      return c.json({ error: 'You cannot message this person.' }, 403)
+    if (
+      target.dm_policy === 'contacts' &&
+      !(await isContact(db, target.id, session.user.id))
+    )
+      return c.json(
+        { error: 'This person accepts messages from contacts only.' },
+        403,
+      )
+    const now = Date.now()
+    const chatId = await createSecretChat(
+      db,
+      session.user.id,
+      target.id,
+      ttlSeconds,
+      now,
+    )
+    hub.push([session.user.id, target.id], { type: 'chat.refresh', chatId })
+    const chat = await getChatItem(core, session.user.id, chatId, now)
+    return c.json({ chat }, 201)
+  })
+
+  app.post('/api/chats/:id/clear', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const chatId = c.req.param('id')
+    const membership = await getMembership(db, chatId, session.user.id)
+    if (!membership) return c.json({ error: 'Chat not found.' }, 404)
+    if (membership.chat.kind === FCHAT_KIND)
+      return c.json({ error: 'FChat history cannot be cleared.' }, 403)
+    const raw = await c.req.json().catch(() => ({}))
+    const body = parseBody(raw) ?? {}
+    if (!onlyKeys(body, ['forEveryone']))
+      return c.json({ error: 'Send clear options.' }, 400)
+    const forEveryone =
+      body.forEveryone === undefined ? false : readBool(body.forEveryone)
+    if (forEveryone === null)
+      return c.json({ error: 'forEveryone must be true or false.' }, 400)
+    const now = Date.now()
+    if (forEveryone) {
+      const canClearAll =
+        membership.chat.kind === 'direct' ||
+        membership.chat.kind === 'secret' ||
+        membership.chat.kind === 'saved' ||
+        membership.role === 'owner' ||
+        memberCan(membership, 'delete')
+      if (!canClearAll)
+        return c.json({ error: 'You cannot clear history for everyone.' }, 403)
+      const mediaRows = await db.query<{ media_id: string }>(
+        `SELECT DISTINCT media_id FROM messages
+         WHERE chat_id = $1 AND deleted_at IS NULL AND created_at <= $2 AND media_id IS NOT NULL`,
+        [chatId, now],
+      )
+      await db.transaction(async (tx) => {
+        const msgRows = await tx.query<{ id: string }>(
+          'SELECT id FROM messages WHERE chat_id = $1 AND deleted_at IS NULL AND created_at <= $2',
+          [chatId, now],
+        )
+        const msgIds = msgRows.map((row) => row.id)
+        if (msgIds.length > 0) {
+          await tx.run(
+            `UPDATE messages SET body = '', deleted_at = $1, pinned_at = NULL, pinned_by = NULL
+             WHERE chat_id = $2 AND deleted_at IS NULL AND created_at <= $1`,
+            [now, chatId],
+          )
+          for (const id of msgIds) {
+            await tx.run('DELETE FROM reactions WHERE message_id = $1', [id])
+            await tx.run('DELETE FROM message_mentions WHERE message_id = $1', [id])
+            await tx.run('DELETE FROM message_hashtags WHERE message_id = $1', [id])
+            await tx.run('DELETE FROM message_reminders WHERE message_id = $1', [id])
+            await tx.run('DELETE FROM collection_messages WHERE message_id = $1', [id])
+            await tx.run('DELETE FROM message_hides WHERE message_id = $1', [id])
+            await tx.run('DELETE FROM message_edits WHERE message_id = $1', [id])
+            await tx.run('DELETE FROM message_views WHERE message_id = $1', [id])
+          }
+        }
+      })
+      for (const item of mediaRows) {
+        await releaseMediaIfUnused(core, item.media_id, now)
+      }
+      await ctx.notifyChat(chatId, { type: 'chat.cleared', chatId, forEveryone: true })
+      await ctx.notifyChat(chatId, { type: 'chat.refresh', chatId })
+    } else {
+      await db.run(
+        `INSERT INTO message_hides (message_id, user_id, hidden_at)
+         SELECT id, $2, $3 FROM messages
+         WHERE chat_id = $1 AND deleted_at IS NULL AND created_at <= $3
+         ON CONFLICT DO NOTHING`,
+        [chatId, session.user.id, now],
+      )
+      hub.push([session.user.id], { type: 'chat.refresh', chatId })
+    }
+    return c.json({ ok: true })
+  })
+
+  app.post('/api/chats/:id/delivered', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const chatId = c.req.param('id')
+    const membership = await getMembership(db, chatId, session.user.id)
+    if (!membership) return c.json({ error: 'Chat not found.' }, 404)
+    if (membership.chat.kind === FCHAT_KIND)
+      return c.json({ ok: true, lastDeliveredAt: membership.lastDeliveredAt })
+    const now = Date.now()
+    await db.run(
+      `UPDATE chat_members SET last_delivered_at = GREATEST(last_delivered_at, $1)
+       WHERE chat_id = $2 AND user_id = $3`,
+      [now, chatId, session.user.id],
+    )
+    const members = await listChatMemberIds(db, chatId)
+    const others = members.filter((id) => id !== session.user.id)
+    if (others.length > 0) {
+      hub.push(others, {
+        type: 'chat.delivered',
+        chatId,
+        userId: session.user.id,
+        lastDeliveredAt: now,
+      })
+    }
+    return c.json({ ok: true, lastDeliveredAt: now })
+  })
+
+  app.post('/api/chats/:id/screenshot', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const chatId = c.req.param('id')
+    const membership = await getMembership(db, chatId, session.user.id)
+    if (!membership) return c.json({ error: 'Chat not found.' }, 404)
+    if (membership.chat.kind !== 'secret' && membership.chat.kind !== 'direct')
+      return c.json({ error: 'Screenshot alerts apply to private chats only.' }, 400)
+    const now = Date.now()
+    const members = await listChatMemberIds(db, chatId)
+    const others = members.filter((id) => id !== session.user.id)
+    if (others.length > 0) {
+      hub.push(others, {
+        type: 'security.screenshot',
+        chatId,
+        userId: session.user.id,
+        displayName: session.user.displayName ?? 'User',
+        createdAt: now,
+      })
+    }
+    return c.json({ ok: true })
+  })
+
   /* ------------------------------------------------ Folders */
   type FolderRow = {
     id: string
@@ -196,7 +371,67 @@ export function registerChatFeatures(ctx: FeatureContext): void {
       'SELECT id, user_id, name, icon, include_rule, exclude_rule, position, created_at, updated_at FROM chat_folders WHERE user_id = $1 ORDER BY position ASC, created_at ASC',
       [session.user.id],
     )
-    return c.json({ folders: rows.map(mapFolder) })
+    if (rows.length === 0) return c.json({ folders: [] })
+    const now = Date.now()
+    const all = await listChats(core, session.user, now)
+    const nonFchat = all.filter((chat) => chat.kind !== FCHAT_KIND)
+    const contactRows = await db.query<{ contact_id: string }>(
+      'SELECT contact_id FROM contacts WHERE owner_id = $1',
+      [session.user.id],
+    )
+    const contacts = new Set(contactRows.map((row) => row.contact_id))
+    const includedRows = await db.query<{ folder_id: string; chat_id: string }>(
+      `SELECT fc.folder_id, fc.chat_id FROM folder_chats fc
+       JOIN chat_folders f ON f.id = fc.folder_id WHERE f.user_id = $1`,
+      [session.user.id],
+    )
+    const excludedRows = await db.query<{ folder_id: string; chat_id: string }>(
+      `SELECT fe.folder_id, fe.chat_id FROM folder_excluded_chats fe
+       JOIN chat_folders f ON f.id = fe.folder_id WHERE f.user_id = $1`,
+      [session.user.id],
+    )
+    const includedByFolder = new Map<string, Set<string>>()
+    for (const r of includedRows) {
+      let set = includedByFolder.get(r.folder_id)
+      if (!set) { set = new Set(); includedByFolder.set(r.folder_id, set) }
+      set.add(r.chat_id)
+    }
+    const excludedByFolder = new Map<string, Set<string>>()
+    for (const r of excludedRows) {
+      let set = excludedByFolder.get(r.folder_id)
+      if (!set) { set = new Set(); excludedByFolder.set(r.folder_id, set) }
+      set.add(r.chat_id)
+    }
+    const folders = rows.map((row) => {
+      const included = includedByFolder.get(row.id) ?? new Set<string>()
+      const excluded = excludedByFolder.get(row.id) ?? new Set<string>()
+      const rule = row.include_rule ? JSON.parse(row.include_rule) : null
+      let chatCount = 0
+      let unreadCount = 0
+      for (const chat of nonFchat) {
+        if (excluded.has(chat.id)) continue
+        let match = included.has(chat.id)
+        if (!match && rule) {
+          match = true
+          if (rule.kind && chat.kind !== rule.kind) match = false
+          else if (rule.unread && chat.unreadCount === 0) match = false
+          else if (rule.muted !== undefined && chat.muted !== rule.muted) match = false
+          else if (rule.contacts === true) {
+            if (chat.kind !== 'direct' || !chat.peer || !contacts.has(chat.peer.id))
+              match = false
+          } else if (rule.contacts === false) {
+            if (chat.kind === 'direct' && chat.peer && contacts.has(chat.peer.id))
+              match = false
+          }
+        }
+        if (match) {
+          chatCount += 1
+          unreadCount += chat.unreadCount
+        }
+      }
+      return { ...mapFolder(row), chatCount, unreadCount }
+    })
+    return c.json({ folders })
   })
 
   app.post('/api/folders', async (c) => {
@@ -230,6 +465,36 @@ export function registerChatFeatures(ctx: FeatureContext): void {
     )
     const row = (await folderFor(session.user.id, id))!
     return c.json({ folder: mapFolder(row) }, 201)
+  })
+
+  app.post('/api/folders/reorder', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const body = parseBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['folderIds']))
+      return c.json({ error: 'Send folder ids.' }, 400)
+    const ids = readIdList(body.folderIds, 30)
+    if (!ids || ids.length === 0)
+      return c.json({ error: 'Send a valid folder list.' }, 400)
+    if (new Set(ids).size !== ids.length)
+      return c.json({ error: 'Folder ids must be unique.' }, 400)
+    const owned = await db.query<{ id: string }>(
+      'SELECT id FROM chat_folders WHERE user_id = $1',
+      [session.user.id],
+    )
+    const ownedSet = new Set(owned.map((row) => row.id))
+    if (ids.some((id) => !ownedSet.has(id)))
+      return c.json({ error: 'Folder not found.' }, 404)
+    const now = Date.now()
+    await db.transaction(async (tx) => {
+      for (let i = 0; i < ids.length; i++) {
+        await tx.run(
+          'UPDATE chat_folders SET position = $1, updated_at = $2 WHERE id = $3 AND user_id = $4',
+          [i, now, ids[i], session.user.id],
+        )
+      }
+    })
+    return c.json({ ok: true })
   })
 
   app.patch('/api/folders/:id', async (c) => {
@@ -395,9 +660,7 @@ export function registerChatFeatures(ctx: FeatureContext): void {
         (chat) =>
           chat.kind !== FCHAT_KIND &&
           !excluded.has(chat.id) &&
-          (included.has(chat.id) ||
-            session.user.hasPassword ||
-            matchesRule(chat)),
+          (included.has(chat.id) || matchesRule(chat)),
       )
       .sort((a, b) => {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
@@ -1063,6 +1326,10 @@ export function registerChatFeatures(ctx: FeatureContext): void {
       discussionChatId: chat.discussion_chat_id,
       welcomeMessage: canManage ? chat.welcome_message : null,
       autoDeleteSeconds: chat.auto_delete_seconds,
+      allowedReactions: parseAllowedReactions(chat.allowed_reactions),
+      defaultPermissions:
+        parseDefaultPermissions(chat.default_permissions) ??
+        DEFAULT_MEMBER_PERMISSIONS,
     })
   })
 
@@ -1091,6 +1358,8 @@ export function registerChatFeatures(ctx: FeatureContext): void {
       'autoDeleteSeconds',
       'username',
       'visibility',
+      'allowedReactions',
+      'defaultPermissions',
     ]
     if (!body || !onlyKeys(body, allowed))
       return c.json({ error: 'Send the chat settings.' }, 400)
@@ -1171,6 +1440,67 @@ export function registerChatFeatures(ctx: FeatureContext): void {
             400,
           )
         fields.username = username
+      }
+    }
+    if (body.allowedReactions !== undefined) {
+      if (body.allowedReactions === null) {
+        fields.allowed_reactions = null
+      } else if (Array.isArray(body.allowedReactions)) {
+        if (body.allowedReactions.length > 50)
+          return c.json({ error: 'Choose up to 50 allowed reactions.' }, 400)
+        const list: string[] = []
+        for (const item of body.allowedReactions) {
+          if (typeof item !== 'string')
+            return c.json({ error: 'Send valid reaction values.' }, 400)
+          const clean = item.trim()
+          if (!clean || clean.length > 64)
+            return c.json({ error: 'Send valid reaction values.' }, 400)
+          if (!list.includes(clean)) list.push(clean)
+        }
+        fields.allowed_reactions = JSON.stringify(list)
+      } else {
+        return c.json({ error: 'Send a list of reactions or null.' }, 400)
+      }
+    }
+    if (body.defaultPermissions !== undefined) {
+      if (membership.chat.kind !== 'group')
+        return c.json({ error: 'Default member permissions exist only for groups.' }, 400)
+      if (body.defaultPermissions === null) {
+        fields.default_permissions = null
+      } else if (
+        body.defaultPermissions &&
+        typeof body.defaultPermissions === 'object' &&
+        !Array.isArray(body.defaultPermissions)
+      ) {
+        const raw = body.defaultPermissions as Record<string, unknown>
+        if (
+          !onlyKeys(raw, [
+            'canSendMessages',
+            'canSendMedia',
+            'canSendPolls',
+            'canAddMembers',
+          ])
+        )
+          return c.json({ error: 'Send valid default permissions.' }, 400)
+        const current =
+          parseDefaultPermissions(membership.chat.default_permissions) ??
+          DEFAULT_MEMBER_PERMISSIONS
+        const next = { ...current }
+        for (const key of [
+          'canSendMessages',
+          'canSendMedia',
+          'canSendPolls',
+          'canAddMembers',
+        ] as const) {
+          if (raw[key] !== undefined) {
+            if (typeof raw[key] !== 'boolean')
+              return c.json({ error: `${key} must be true or false.` }, 400)
+            next[key] = raw[key] as boolean
+          }
+        }
+        fields.default_permissions = JSON.stringify(next)
+      } else {
+        return c.json({ error: 'Send valid default permissions.' }, 400)
       }
     }
     if (Object.keys(fields).length === 0)
@@ -1372,6 +1702,13 @@ export function registerChatFeatures(ctx: FeatureContext): void {
       return c.json({ error: 'FChat is a read-only chat.' }, 403)
     if (!canPostMessage(membership))
       return c.json({ error: 'You cannot post in this chat.' }, 403)
+    if (membership.chat.kind === 'group' && membership.role === 'member') {
+      const perms =
+        parseDefaultPermissions(membership.chat.default_permissions) ??
+        DEFAULT_MEMBER_PERMISSIONS
+      if (!perms.canSendPolls)
+        return c.json({ error: 'Members cannot create polls in this group.' }, 403)
+    }
     const body = parseBody(await c.req.json().catch(() => null))
     const allowed = [
       'question',

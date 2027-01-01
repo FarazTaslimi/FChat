@@ -1,16 +1,36 @@
 import type { WebSocket } from 'ws'
 
+export const EPHEMERAL_EVENTS = new Set([
+  'typing',
+  'presence',
+  'call.signal',
+  'chat.delivered',
+])
+
+export type EventSink = (
+  userId: string,
+  event: Record<string, unknown>,
+) => Promise<number | null>
+
 /** Pushes events to open sockets of the listed users. */
 export interface Hub {
   push(userIds: string[], event: Record<string, unknown>): void
   count(userId: string): number
   /** Closes every open socket of a user (logout-all, password reset). */
   closeUser?(userId: string): void
+  /** Attaches a sink that persists non-ephemeral events and returns a per-user seq. */
+  setSink?(sink: EventSink): void
 }
 
 /** In-process WebSocket hub. One app instance keeps one hub. */
 export class MemoryHub implements Hub {
   private sockets = new Map<string, Set<WebSocket>>()
+  private sink: EventSink | null = null
+  private queues = new Map<string, Promise<void>>()
+
+  setSink(sink: EventSink): void {
+    this.sink = sink
+  }
 
   add(userId: string, socket: WebSocket): void {
     let set = this.sockets.get(userId)
@@ -50,19 +70,57 @@ export class MemoryHub implements Hub {
     this.sockets.delete(userId)
   }
 
-  push(userIds: string[], event: Record<string, unknown>): void {
-    const text = JSON.stringify(event)
-    for (const userId of new Set(userIds)) {
-      const set = this.sockets.get(userId)
-      if (!set) continue
-      for (const socket of set) {
-        if (socket.readyState !== 1) continue
-        try {
-          socket.send(text)
-        } catch {
-          set.delete(socket)
-        }
+  private sendToUser(userId: string, payload: Record<string, unknown>): void {
+    const set = this.sockets.get(userId)
+    if (!set) return
+    const text = JSON.stringify(payload)
+    for (const socket of set) {
+      if (socket.readyState !== 1) continue
+      try {
+        socket.send(text)
+      } catch {
+        set.delete(socket)
       }
+    }
+  }
+
+  push(userIds: string[], event: Record<string, unknown>): void {
+    const unique = [...new Set(userIds)]
+    if (unique.length === 0) return
+    const eventType = typeof event.type === 'string' ? event.type : ''
+    const shouldPersist =
+      Boolean(this.sink) &&
+      !EPHEMERAL_EVENTS.has(eventType) &&
+      typeof event.seq !== 'number'
+
+    if (!shouldPersist || !this.sink) {
+      for (const userId of unique) {
+        this.sendToUser(userId, event)
+      }
+      return
+    }
+
+    const sink = this.sink
+    for (const userId of unique) {
+      const prev = this.queues.get(userId) ?? Promise.resolve()
+      const next = prev
+        .then(async () => {
+          let seq: number | null = null
+          try {
+            seq = await sink(userId, event)
+          } catch {
+            seq = null
+          }
+          const payload = seq !== null ? { ...event, seq } : event
+          this.sendToUser(userId, payload)
+        })
+        .catch(() => undefined)
+      this.queues.set(userId, next)
+      next.finally(() => {
+        if (this.queues.get(userId) === next) {
+          this.queues.delete(userId)
+        }
+      })
     }
   }
 }

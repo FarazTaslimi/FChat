@@ -14,6 +14,7 @@ import {
   addFchatMessage,
   canForwardMedia,
   createGroupOrChannel,
+  DEFAULT_MEMBER_PERMISSIONS,
   deleteChatData,
   deleteMessageById,
   discoverPublicChats,
@@ -42,6 +43,8 @@ import {
   markChatUnread,
   MESSAGE_MAX_LENGTH,
   MESSAGE_MEDIA_KINDS,
+  parseAllowedReactions,
+  parseDefaultPermissions,
   REACTION_EMOJIS,
   removeChatMember,
   removeContact,
@@ -73,6 +76,7 @@ import { registerAiFeatures } from './features/ai'
 import { registerMediaExtraFeatures } from './features/media-extra'
 import { registerPushFeatures } from './features/push'
 import { registerAdvantageFeatures } from './features/advantage'
+import { registerQrAuthFeatures } from './features/qr-auth'
 import {
   MEDIA_LIMITS,
   loadConfig,
@@ -293,7 +297,16 @@ function validateMediaInput(
   }
   if (limit.mimeTypes && !limit.mimeTypes.includes(mimeType))
     return `This file type is not allowed for ${kind}.`
-  if (limit.maxDurationMs !== null) {
+  if (kind === 'avatar' && mimeType.startsWith('video/')) {
+    if (
+      durationMs === null ||
+      !Number.isFinite(durationMs) ||
+      durationMs <= 0 ||
+      durationMs > 5000
+    ) {
+      return 'Video avatars must be 5 seconds or shorter.'
+    }
+  } else if (limit.maxDurationMs !== null) {
     if (
       durationMs === null ||
       !Number.isFinite(durationMs) ||
@@ -318,6 +331,15 @@ export function createApp(deps: AppDeps) {
   const mailer = deps.mailer ?? sendVerificationEmail
   const limiter = deps.limiter ?? new RateLimiter()
   const presenceTouched = new Map<string, number>()
+
+  // Persist non-ephemeral realtime events per user so /api/sync can catch up.
+  hub.setSink?.(async (userId, event) => {
+    const row = await db.one<{ seq: string | number }>(
+      'INSERT INTO user_events (user_id, event, created_at) VALUES ($1, $2, $3) RETURNING seq',
+      [userId, JSON.stringify(event), Date.now()],
+    )
+    return row ? Number(row.seq) : null
+  })
 
   const app = new Hono()
 
@@ -1911,9 +1933,15 @@ export function createApp(deps: AppDeps) {
         { error: 'You can only add members to groups and channels.' },
         400,
       )
+    const explicitDefaultPerms = parseDefaultPermissions(
+      membership.chat.default_permissions,
+    )
     const allowed =
       membership.role === 'owner' ||
-      (membership.chat.kind === 'group' && membership.role === 'admin')
+      (membership.chat.kind === 'group' && membership.role === 'admin') ||
+      (membership.chat.kind === 'group' &&
+        membership.role === 'member' &&
+        explicitDefaultPerms?.canAddMembers === true)
     if (!allowed)
       return c.json({ error: 'Only the owner can add members.' }, 403)
     const body = parseBody(await c.req.json().catch(() => null))
@@ -2004,8 +2032,8 @@ export function createApp(deps: AppDeps) {
     if (!membership) return c.json({ error: 'Chat not found.' }, 404)
     if (membership.chat.kind !== 'group')
       return c.json({ error: 'Admins exist only in groups.' }, 400)
-    if (membership.role !== 'owner')
-      return c.json({ error: 'Only the owner can change roles.' }, 403)
+    if (membership.role !== 'owner' && !memberCan(membership, 'promote'))
+      return c.json({ error: 'You cannot change member roles.' }, 403)
     const body = parseBody(await c.req.json().catch(() => null))
     if (
       !body ||
@@ -2020,6 +2048,8 @@ export function createApp(deps: AppDeps) {
     if (!target) return c.json({ error: 'Member not found.' }, 404)
     if (target.role === 'owner')
       return c.json({ error: 'The owner role cannot be changed.' }, 400)
+    if (membership.role !== 'owner' && target.role === 'admin')
+      return c.json({ error: 'Only the owner can change an admin.' }, 403)
     let permissionsJson: string | null | undefined
     if (body.permissions !== undefined) {
       if (!Array.isArray(body.permissions) || body.permissions.length > ALL_PERMISSIONS.length)
@@ -2261,6 +2291,12 @@ export function createApp(deps: AppDeps) {
         'silent',
         'topicId',
         'e2ee',
+        'stickerId',
+        'emoji',
+        'ttlSeconds',
+        'viewOnce',
+        'location',
+        'thumbnailMediaId',
       ])
     )
       return c.json({ error: 'Send a message.' }, 400)
@@ -2292,10 +2328,22 @@ export function createApp(deps: AppDeps) {
     const kindRaw = body.kind === undefined ? 'text' : body.kind
     if (
       typeof kindRaw !== 'string' ||
-      (kindRaw !== 'text' && !MESSAGE_MEDIA_KINDS.includes(kindRaw as MessageKind))
+      (kindRaw !== 'text' &&
+        kindRaw !== 'location' &&
+        !MESSAGE_MEDIA_KINDS.includes(kindRaw as MessageKind))
     )
       return c.json({ error: 'Choose a valid message type.' }, 400)
     const kind = kindRaw as MessageKind
+    if (membership.chat.kind === 'group' && membership.role === 'member') {
+      const perms =
+        parseDefaultPermissions(membership.chat.default_permissions) ??
+        DEFAULT_MEMBER_PERMISSIONS
+      if (!perms.canSendMessages)
+        return c.json({ error: 'Members cannot send messages in this group.' }, 403)
+      if (MESSAGE_MEDIA_KINDS.includes(kind) && !perms.canSendMedia)
+        return c.json({ error: 'Members cannot send media in this group.' }, 403)
+    }
+    let locationJson: string | null = null
     let text: string
     if (kind === 'text') {
       const rawBody = body.body
@@ -2311,6 +2359,55 @@ export function createApp(deps: AppDeps) {
       text = parsed
       if (body.mediaId !== undefined && body.mediaId !== null)
         return c.json({ error: 'A text message cannot have media.' }, 400)
+    } else if (kind === 'location') {
+      if (body.mediaId !== undefined && body.mediaId !== null)
+        return c.json({ error: 'A location message cannot have media.' }, 400)
+      const loc = parseBody(body.location)
+      if (!loc || !onlyKeys(loc, ['lat', 'lng', 'title', 'liveUntil']))
+        return c.json({ error: 'Send a valid location.' }, 400)
+      const lat = typeof loc.lat === 'number' ? loc.lat : NaN
+      const lng = typeof loc.lng === 'number' ? loc.lng : NaN
+      if (
+        !Number.isFinite(lat) ||
+        lat < -90 ||
+        lat > 90 ||
+        !Number.isFinite(lng) ||
+        lng < -180 ||
+        lng > 180
+      )
+        return c.json({ error: 'Send valid latitude and longitude.' }, 400)
+      let title: string | undefined
+      if (loc.title !== undefined && loc.title !== null) {
+        if (typeof loc.title !== 'string')
+          return c.json({ error: 'Send a valid location title.' }, 400)
+        const trimmed = loc.title.trim()
+        if (trimmed.length > 120)
+          return c.json({ error: 'Keep the location title under 120 characters.' }, 400)
+        if (trimmed) title = trimmed
+      }
+      let liveUntil: number | undefined
+      if (loc.liveUntil !== undefined && loc.liveUntil !== null) {
+        if (
+          typeof loc.liveUntil !== 'number' ||
+          !Number.isFinite(loc.liveUntil) ||
+          loc.liveUntil <= Date.now()
+        )
+          return c.json({ error: 'Send a future liveUntil timestamp.' }, 400)
+        liveUntil = Math.floor(loc.liveUntil)
+      }
+      locationJson = JSON.stringify({
+        lat,
+        lng,
+        ...(title !== undefined ? { title } : {}),
+        ...(liveUntil !== undefined ? { liveUntil } : {}),
+      })
+      const parsed = readCaption(body.body)
+      if (parsed === null)
+        return c.json(
+          { error: `Use up to ${MESSAGE_MAX_LENGTH} characters for the caption.` },
+          400,
+        )
+      text = parsed || title || ''
     } else {
       const parsed = readCaption(body.body)
       if (parsed === null)
@@ -2348,8 +2445,32 @@ export function createApp(deps: AppDeps) {
       replyToId = target.id
     }
     let mediaId: string | null = null
+    let mediaOwnedByCaller = false
     const now = Date.now()
-    if (kind !== 'text') {
+    if (kind === 'sticker' && typeof body.stickerId === 'string' && body.stickerId) {
+      const sticker = await db.one<{
+        id: string
+        media_id: string
+        emoji: string | null
+      }>('SELECT id, media_id, emoji FROM stickers WHERE id = $1', [
+        body.stickerId,
+      ])
+      if (!sticker) return c.json({ error: 'Sticker not found.' }, 404)
+      const media = await getMediaRow(db, sticker.media_id)
+      if (!media || isMediaGone(media, now))
+        return c.json(
+          { error: 'This sticker is no longer available.', code: 'media_expired' },
+          400,
+        )
+      mediaId = media.id
+      if (!text) {
+        const fallback =
+          typeof body.emoji === 'string' && body.emoji.trim().length <= 16
+            ? body.emoji.trim()
+            : sticker.emoji
+        if (fallback) text = fallback
+      }
+    } else if (kind !== 'text' && kind !== 'location') {
       if (typeof body.mediaId !== 'string' || !body.mediaId)
         return c.json({ error: 'Upload the file first.' }, 400)
       const media = await getMediaRow(db, body.mediaId)
@@ -2368,6 +2489,50 @@ export function createApp(deps: AppDeps) {
       if (!(await verifyMediaUploaded(core, media)))
         return c.json({ error: 'Upload the file first.' }, 400)
       mediaId = media.id
+      mediaOwnedByCaller = true
+      if (kind === 'sticker' && !text && typeof body.emoji === 'string' && body.emoji.trim().length <= 16) {
+        text = body.emoji.trim()
+      }
+    }
+    let viewOnce = false
+    if (body.viewOnce !== undefined) {
+      if (typeof body.viewOnce !== 'boolean')
+        return c.json({ error: 'viewOnce must be true or false.' }, 400)
+      if (body.viewOnce && (kind === 'text' || kind === 'location'))
+        return c.json({ error: 'View-once is only supported for media messages.' }, 400)
+      viewOnce = body.viewOnce
+    }
+    let ttlSeconds: number | null = null
+    if (body.ttlSeconds !== undefined && body.ttlSeconds !== null) {
+      if (
+        typeof body.ttlSeconds !== 'number' ||
+        !Number.isInteger(body.ttlSeconds) ||
+        body.ttlSeconds < 1 ||
+        body.ttlSeconds > 31 * 24 * 60 * 60
+      )
+        return c.json(
+          { error: 'ttlSeconds must be between 1 and 2678400.' },
+          400,
+        )
+      ttlSeconds = body.ttlSeconds
+    }
+    if (
+      body.thumbnailMediaId !== undefined &&
+      body.thumbnailMediaId !== null &&
+      mediaId &&
+      mediaOwnedByCaller
+    ) {
+      if (typeof body.thumbnailMediaId !== 'string' || !body.thumbnailMediaId)
+        return c.json({ error: 'Send a valid thumbnail media id.' }, 400)
+      const thumb = await getMediaRow(db, body.thumbnailMediaId)
+      if (!thumb || thumb.owner_id !== session.user.id || thumb.kind !== 'photo')
+        return c.json({ error: 'Thumbnail must be a photo you own.' }, 400)
+      if (isMediaGone(thumb, now) || !(await verifyMediaUploaded(core, thumb)))
+        return c.json({ error: 'Upload the thumbnail first.' }, 400)
+      await db.run('UPDATE media SET thumbnail_media_id = $1 WHERE id = $2', [
+        thumb.id,
+        mediaId,
+      ])
     }
     let topicId: string | null = null
     if (body.topicId !== undefined && body.topicId !== null) {
@@ -2393,10 +2558,15 @@ export function createApp(deps: AppDeps) {
     )
     if (moderation.blocked)
       return c.json({ error: moderation.error, code: moderation.code }, 403)
-    const expiresAt =
+    const chatExpiry =
       membership.chat.auto_delete_seconds > 0
         ? now + membership.chat.auto_delete_seconds * 1000
         : null
+    const msgExpiry = ttlSeconds !== null ? now + ttlSeconds * 1000 : null
+    const expiresAt =
+      chatExpiry !== null && msgExpiry !== null
+        ? Math.min(chatExpiry, msgExpiry)
+        : (msgExpiry ?? chatExpiry)
     const row = await sendMessage(
       core,
       membership.chat,
@@ -2412,6 +2582,8 @@ export function createApp(deps: AppDeps) {
         topicId,
         expiresAt,
         e2ee: e2eeJson,
+        viewOnce,
+        location: locationJson,
       },
       now,
     )
@@ -2500,7 +2672,7 @@ export function createApp(deps: AppDeps) {
       return c.json({ error: 'FChat messages cannot be deleted.' }, 403)
     if (c.req.query('scope') === 'me') {
       await db.run(
-        `INSERT INTO message_hides (message_id, user_id, created_at) VALUES ($1, $2, $3)
+        `INSERT INTO message_hides (message_id, user_id, hidden_at) VALUES ($1, $2, $3)
          ON CONFLICT DO NOTHING`,
         [messageId, session.user.id, Date.now()],
       )
@@ -2534,14 +2706,26 @@ export function createApp(deps: AppDeps) {
     if (row.deleted_at !== null)
       return c.json({ error: 'This message was deleted.' }, 400)
     const body = parseBody(await c.req.json().catch(() => null))
-    if (
-      !body ||
-      !onlyKeys(body, ['emoji']) ||
-      typeof body.emoji !== 'string' ||
-      !REACTION_EMOJIS.includes(body.emoji)
-    )
+    if (!body || !onlyKeys(body, ['emoji']) || typeof body.emoji !== 'string')
       return c.json({ error: 'Choose a supported reaction.' }, 400)
-    await toggleReaction(core, messageId, session.user.id, body.emoji, Date.now())
+    const emoji = body.emoji.trim()
+    const isCustomEmoji = /^custom:[A-Za-z0-9_-]{1,64}$/.test(emoji)
+    const isUnicodeEmoji =
+      emoji.length >= 1 &&
+      emoji.length <= 16 &&
+      !/[\s\u0000-\u001f\u007f]/.test(emoji) &&
+      (REACTION_EMOJIS.includes(emoji) || /\p{Extended_Pictographic}/u.test(emoji))
+    if (!isCustomEmoji && !isUnicodeEmoji)
+      return c.json({ error: 'Choose a valid emoji reaction.' }, 400)
+    const allowedReactions = parseAllowedReactions(
+      membership.chat.allowed_reactions,
+    )
+    if (allowedReactions !== null && !allowedReactions.includes(emoji))
+      return c.json(
+        { error: 'This reaction is not allowed in this chat.' },
+        400,
+      )
+    await toggleReaction(core, messageId, session.user.id, emoji, Date.now())
     const message = await getHydratedMessage(core, session.user.id, messageId)
     await notifyChat(row.chat_id, {
       type: 'message.updated',
@@ -2610,6 +2794,8 @@ export function createApp(deps: AppDeps) {
     const sourceMembership = await getMembership(db, source.chat_id, session.user.id)
     if (!sourceMembership || sourceMembership.chat.kind === FCHAT_KIND)
       return c.json({ error: 'Message not found.' }, 404)
+    if (sourceMembership.chat.kind === 'secret')
+      return c.json({ error: 'Messages in secret chats cannot be forwarded.' }, 403)
     if (source.deleted_at !== null)
       return c.json({ error: 'This message was deleted.' }, 400)
     const body = parseBody(await c.req.json().catch(() => null))
@@ -2744,6 +2930,7 @@ export function createApp(deps: AppDeps) {
   registerMediaExtraFeatures(featureContext)
   registerPushFeatures(featureContext)
   registerAdvantageFeatures(featureContext)
+  registerQrAuthFeatures(featureContext)
 
   app.notFound((c) =>
     c.req.path === '/api' || c.req.path.startsWith('/api/')

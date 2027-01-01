@@ -20,6 +20,7 @@ export type MessageKind =
   | 'document'
   | 'sticker'
   | 'poll'
+  | 'location'
 
 export const MESSAGE_MEDIA_KINDS: MediaKind[] = [
   'photo',
@@ -95,7 +96,7 @@ export const MEDIA_LIMITS: Record<MediaKind, MediaLimit> = {
   avatar: {
     maxBytes: 5 * MB,
     maxDurationMs: null,
-    mimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
+    mimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/webm'],
     expires: false,
   },
   // Sticker and custom-emoji images. They do not expire.
@@ -134,6 +135,12 @@ export type Config = {
   apiSource: string
   /** All accepted X-Client-Source values (android and windows by default). */
   apiSources: string[]
+  /** STUN/TURN configuration for WebRTC calls. */
+  stunUrls: string[]
+  turnUrl: string | null
+  turnUsername: string | null
+  turnCredential: string | null
+  turnSecret: string | null
 }
 
 function intFromEnv(
@@ -159,6 +166,10 @@ export function apiSourcesFromEnv(env: NodeJS.ProcessEnv, apiSource: string): st
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const appOrigin = env.APP_ORIGIN?.trim() || null
   const apiSource = env.API_SOURCE?.trim().toLowerCase() || 'android'
+  const stunRaw = env.STUN_URLS?.trim()
+  const stunUrls = stunRaw
+    ? stunRaw.split(',').map((s) => s.trim()).filter(Boolean)
+    : ['stun:stun.l.google.com:19302']
   return {
     appOrigin,
     mediaTtlDays: intFromEnv(env, 'MEDIA_TTL_DAYS', 30),
@@ -179,5 +190,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     apiKey: env.API_KEY?.trim() || null,
     apiSource,
     apiSources: apiSourcesFromEnv(env, apiSource),
+    stunUrls,
+    turnUrl: env.TURN_URL?.trim() || null,
+    turnUsername: env.TURN_USERNAME?.trim() || null,
+    turnCredential: env.TURN_CREDENTIAL?.trim() || null,
+    turnSecret: env.TURN_SECRET?.trim() || null,
   }
 }

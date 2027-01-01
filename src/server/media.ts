@@ -20,6 +20,7 @@ export type MediaRow = {
   width: number | null
   height: number | null
   storage_key: string
+  thumbnail_media_id: string | null
   status: 'pending' | 'ready' | 'deleted'
   expires_at: number | null
   deleted_at: number | null
@@ -27,7 +28,7 @@ export type MediaRow = {
 }
 
 export const MEDIA_COLUMNS =
-  'id, owner_id, kind, mime_type, size_bytes, file_name, duration_ms, width, height, storage_key, status, expires_at, deleted_at, created_at'
+  'id, owner_id, kind, mime_type, size_bytes, file_name, duration_ms, width, height, storage_key, thumbnail_media_id, status, expires_at, deleted_at, created_at'
 
 export async function getMediaRow(
   db: Db,
@@ -87,6 +88,16 @@ export async function mediaInfo(
   now: number,
 ): Promise<MediaInfo> {
   const expired = row.status !== 'ready' || isMediaGone(row, now)
+  const url = expired ? null : await mediaUrl(core, row, now)
+  let thumbnailUrl: string | null = null
+  if (!expired) {
+    if (row.thumbnail_media_id) {
+      const thumb = await getMediaRow(core.db, row.thumbnail_media_id)
+      thumbnailUrl = thumb ? await mediaUrl(core, thumb, now) : null
+    } else if (row.kind === 'photo') {
+      thumbnailUrl = url
+    }
+  }
   return {
     id: row.id,
     kind: row.kind,
@@ -96,7 +107,8 @@ export async function mediaInfo(
     durationMs: row.duration_ms,
     width: row.width,
     height: row.height,
-    url: expired ? null : await mediaUrl(core, row, now),
+    url,
+    thumbnailUrl,
     expired,
     expiresAt: row.expires_at,
   }
@@ -178,13 +190,14 @@ export async function createMediaRow(
     width: input.width,
     height: input.height,
     storage_key: key,
+    thumbnail_media_id: null,
     status: 'pending',
     expires_at: expiresAt,
     deleted_at: null,
     created_at: now,
   }
   await core.db.run(
-    `INSERT INTO media (${MEDIA_COLUMNS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+    `INSERT INTO media (${MEDIA_COLUMNS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
     [
       row.id,
       row.owner_id,
@@ -196,6 +209,7 @@ export async function createMediaRow(
       row.width,
       row.height,
       row.storage_key,
+      row.thumbnail_media_id,
       row.status,
       row.expires_at,
       row.deleted_at,
@@ -275,6 +289,7 @@ export async function releaseMediaIfUnused(
        + (SELECT COUNT(*) FROM stickers WHERE media_id = $1)
        + (SELECT COUNT(*) FROM business_catalog WHERE media_id = $1)
        + (SELECT COUNT(*) FROM story_highlights WHERE cover_media_id = $1)
+       + (SELECT COUNT(*) FROM media WHERE thumbnail_media_id = $1 AND deleted_at IS NULL)
      ) AS count`,
     [mediaId],
   )

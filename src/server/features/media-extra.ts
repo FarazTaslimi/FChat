@@ -15,6 +15,7 @@ import {
   getMediaRows,
   isMediaGone,
   mediaInfo,
+  mediaUrl,
   releaseMediaIfUnused,
   verifyMediaUploaded,
 } from '../media'
@@ -51,6 +52,91 @@ export function registerMediaExtraFeatures(ctx: FeatureContext): void {
       mediaTtlDays: core.config.mediaTtlDays,
       counts,
     })
+  })
+
+  app.get('/api/media/:id/thumbnail', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const mediaId = c.req.param('id')
+    if (!isId(mediaId)) return c.json({ error: 'Media not found.' }, 404)
+    const row = await getMediaRow(db, mediaId)
+    const now = Date.now()
+    if (!row || row.status !== 'ready' || isMediaGone(row, now)) {
+      return c.json({ error: 'Media not found.' }, 404)
+    }
+    let allowed = row.owner_id === session.user.id
+    if (!allowed) {
+      const msg = await db.one<{ found: number }>(
+        `SELECT 1 AS found FROM messages m
+         JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = $2
+         WHERE m.media_id = $1 AND m.deleted_at IS NULL LIMIT 1`,
+        [row.id, session.user.id],
+      )
+      allowed = Boolean(msg)
+    }
+    if (!allowed) {
+      const avatar = await db.one<{ found: number }>(
+        'SELECT 1 AS found FROM users WHERE avatar_media_id = $1 LIMIT 1',
+        [row.id],
+      )
+      allowed = Boolean(avatar)
+    }
+    if (!allowed) {
+      const sticker = await db.one<{ found: number }>(
+        'SELECT 1 AS found FROM stickers WHERE media_id = $1 LIMIT 1',
+        [row.id],
+      )
+      allowed = Boolean(sticker)
+    }
+    if (!allowed) return c.json({ error: 'Media not found.' }, 404)
+    const target = row.thumbnail_media_id
+      ? await getMediaRow(db, row.thumbnail_media_id)
+      : row.kind === 'photo'
+        ? row
+        : null
+    if (!target) return c.json({ error: 'Thumbnail not available.' }, 404)
+    const url = await mediaUrl(core, target, now)
+    if (!url) return c.json({ error: 'Thumbnail not available.' }, 404)
+    return c.json({
+      url,
+      expiresAt: now + core.config.downloadUrlTtlMs,
+    })
+  })
+
+  app.put('/api/media/:id/thumbnail', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const mediaId = c.req.param('id')
+    if (!isId(mediaId)) return c.json({ error: 'Media not found.' }, 404)
+    const row = await getMediaRow(db, mediaId)
+    if (!row || row.owner_id !== session.user.id) {
+      return c.json({ error: 'Media not found.' }, 404)
+    }
+    const body = parseBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['thumbnailMediaId'])) {
+      return c.json({ error: 'Send a thumbnailMediaId.' }, 400)
+    }
+    if (body.thumbnailMediaId === null) {
+      await db.run('UPDATE media SET thumbnail_media_id = NULL WHERE id = $1', [
+        row.id,
+      ])
+      return c.json({ ok: true, thumbnailMediaId: null })
+    }
+    if (!isId(body.thumbnailMediaId)) {
+      return c.json({ error: 'Send a valid thumbnail image.' }, 400)
+    }
+    const thumb = await getMediaRow(db, body.thumbnailMediaId)
+    if (!thumb || thumb.owner_id !== session.user.id || thumb.kind !== 'photo') {
+      return c.json({ error: 'Thumbnail image not found.' }, 404)
+    }
+    if (isMediaGone(thumb, Date.now()) || !(await verifyMediaUploaded(core, thumb))) {
+      return c.json({ error: 'Upload the thumbnail image first.' }, 400)
+    }
+    await db.run('UPDATE media SET thumbnail_media_id = $1 WHERE id = $2', [
+      thumb.id,
+      row.id,
+    ])
+    return c.json({ ok: true, thumbnailMediaId: thumb.id })
   })
 
   type GalleryMessage = {

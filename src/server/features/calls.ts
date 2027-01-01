@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto'
 import {
   findOrCreateDirectChat,
   getChatRow,
@@ -330,6 +331,45 @@ export function registerCallFeatures(ctx: FeatureContext): void {
     const view = await viewCall(call)
     await broadcastCall(id, { type: 'call.scheduled' })
     return c.json({ call: view }, 201)
+  })
+
+  app.get('/api/calls/ice-servers', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const { stunUrls, turnUrl, turnUsername, turnCredential, turnSecret } =
+      core.config
+    const iceServers: {
+      urls: string | string[]
+      username?: string
+      credential?: string
+    }[] = []
+    if (stunUrls.length > 0) {
+      iceServers.push({ urls: stunUrls })
+    }
+    if (turnUrl) {
+      const urls = turnUrl
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      if (urls.length > 0) {
+        if (turnSecret) {
+          const ttlSeconds = 24 * 60 * 60
+          const expiry = Math.floor(Date.now() / 1000) + ttlSeconds
+          const username = `${expiry}:${session.user.id}`
+          const credential = createHmac('sha1', turnSecret)
+            .update(username)
+            .digest('base64')
+          iceServers.push({ urls, username, credential })
+        } else if (turnUsername && turnCredential) {
+          iceServers.push({
+            urls,
+            username: turnUsername,
+            credential: turnCredential,
+          })
+        }
+      }
+    }
+    return c.json({ iceServers })
   })
 
   /* ------------------------------------------------ Lists / details */

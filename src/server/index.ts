@@ -71,7 +71,7 @@ async function main(): Promise<void> {
   } else {
     staticApp.get('*', (c) =>
       c.text(
-        'FChat API is running. The web client is served by Vite in development (bun run dev) or from dist/client after a build.',
+        'FChat API is running. The web client is served by Vite in development (npm run dev) or from dist/client after a build.',
       ),
     )
   }
@@ -181,8 +181,44 @@ async function main(): Promise<void> {
           })
           return
         }
+        if (event.type === 'delivered' && typeof event.chatId === 'string') {
+          const chatId = event.chatId
+          const membership = await db.one<{ kind: string }>(
+            `SELECT c.kind FROM chat_members cm JOIN chats c ON c.id = cm.chat_id
+             WHERE cm.chat_id = $1 AND cm.user_id = $2`,
+            [chatId, userId],
+          )
+          if (!membership || membership.kind === 'fchat') return
+          const now = Date.now()
+          await db.run(
+            'UPDATE chat_members SET last_delivered_at = GREATEST(last_delivered_at, $1) WHERE chat_id = $2 AND user_id = $3',
+            [now, chatId, userId],
+          )
+          const members = await listChatMemberIds(db, chatId)
+          hub.push(
+            members.filter((id) => id !== userId),
+            {
+              type: 'chat.delivered',
+              chatId,
+              userId,
+              lastDeliveredAt: now,
+            },
+          )
+          return
+        }
         if (event.type !== 'typing' || typeof event.chatId !== 'string') return
         const chatId = event.chatId
+        const allowedActions = new Set([
+          'typing',
+          'record_voice',
+          'record_video',
+          'upload_photo',
+          'upload_document',
+        ])
+        const action =
+          typeof event.action === 'string' && allowedActions.has(event.action)
+            ? event.action
+            : 'typing'
         const now = Date.now()
         const last = typingAt.get(chatId) ?? 0
         if (now - last < 3_000) return
@@ -206,6 +242,7 @@ async function main(): Promise<void> {
             chatId,
             userId,
             displayName: session.user.displayName,
+            action,
           },
         )
       })().catch(() => undefined)
@@ -303,7 +340,12 @@ async function main(): Promise<void> {
   const inactiveTimer = setInterval(runInactivePurge, 60 * 60_000)
   inactiveTimer.unref()
 
-  const port = Number(process.env.PORT || 3000)
+  const isDevFlag = process.argv.includes('--dev')
+  const port = Number(
+    process.env.APP_PORT ||
+      (!isDevFlag && process.env.PORT ? process.env.PORT : '') ||
+      3000,
+  )
   server.listen(port, '0.0.0.0', () => {
     console.log(
       `[fchat] listening on http://0.0.0.0:${port} (storage: ${storage.driver}, media TTL: ${config.mediaTtlDays} day(s))`,

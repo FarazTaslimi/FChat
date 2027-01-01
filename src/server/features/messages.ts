@@ -1,9 +1,11 @@
 import type { Hono } from 'hono'
 import {
   canPostMessage,
+  deleteMessageById,
   FCHAT_KIND,
   findMessageByClientId,
   getChatRow,
+  getHydratedMessage,
   getMembership,
   getMessageRow,
   listChatMemberIds,
@@ -15,7 +17,8 @@ import {
   type MessageRow,
 } from '../chats'
 import type { MessageKind } from '../config'
-import { getMediaRow, isMediaGone, verifyMediaUploaded } from '../media'
+import { getMediaRow, getMediaRows, isMediaGone, mediaUrl, verifyMediaUploaded } from '../media'
+import { fetchLinkPreview, validatePreviewUrl } from '../message-hooks'
 import type { FeatureContext } from '../feature-context'
 import {
   cleanOptionalText,
@@ -159,7 +162,11 @@ export function registerMessageFeatures(ctx: FeatureContext): void {
         continue
       }
       const sourceMembership = await getMembership(db, source.chat_id, session.user.id)
-      if (!sourceMembership || sourceMembership.chat.kind === FCHAT_KIND) {
+      if (
+        !sourceMembership ||
+        sourceMembership.chat.kind === FCHAT_KIND ||
+        sourceMembership.chat.kind === 'secret'
+      ) {
         skipped += 1
         continue
       }
@@ -1121,6 +1128,8 @@ export function registerMessageFeatures(ctx: FeatureContext): void {
     const chatId = c.req.param('id')
     const membership = await getMembership(db, chatId, session.user.id)
     if (!membership) return c.json({ error: 'Chat not found.' }, 404)
+    if (membership.chat.kind === 'secret')
+      return c.json({ error: 'Secret chats cannot be exported.' }, 403)
     const now = Date.now()
     const rows = await db.query<{
       id: string
@@ -1181,6 +1190,201 @@ export function registerMessageFeatures(ctx: FeatureContext): void {
       })),
     })
   })
+
+  /* ------------------------------------------------ Message read-by list */
+  app.get('/api/messages/:id/readers', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const row = await getMessageRow(db, c.req.param('id'))
+    if (!row || row.deleted_at !== null)
+      return c.json({ error: 'Message not found.' }, 404)
+    const membership = await getMembership(db, row.chat_id, session.user.id)
+    if (!membership || membership.chat.kind === FCHAT_KIND)
+      return c.json({ error: 'Message not found.' }, 404)
+    if (
+      membership.chat.kind === 'direct' ||
+      membership.chat.kind === 'secret'
+    ) {
+      const privacy = await db.one<{ read_receipts: boolean }>(
+        'SELECT read_receipts FROM users WHERE id = $1',
+        [session.user.id],
+      )
+      if (privacy?.read_receipts === false) return c.json({ readers: [] })
+    }
+    const readerRows = await db.query<{
+      user_id: string
+      display_name: string | null
+      avatar_media_id: string | null
+      last_read_at: number
+    }>(
+      `SELECT cm.user_id, u.display_name, u.avatar_media_id, cm.last_read_at
+       FROM chat_members cm
+       JOIN users u ON u.id = cm.user_id
+       WHERE cm.chat_id = $1 AND cm.user_id != $2
+         AND cm.last_read_at >= $3 AND u.read_receipts = TRUE
+       ORDER BY cm.last_read_at DESC LIMIT 100`,
+      [row.chat_id, row.sender_id, row.created_at],
+    )
+    const avatarIds = readerRows
+      .map((r) => r.avatar_media_id)
+      .filter((id): id is string => Boolean(id))
+    const avatars = await getMediaRows(db, avatarIds)
+    const now = Date.now()
+    const readers = await Promise.all(
+      readerRows.map(async (reader) => {
+        const media = reader.avatar_media_id
+          ? avatars.get(reader.avatar_media_id)
+          : undefined
+        const avatarUrl = media ? await mediaUrl(core, media, now) : null
+        return {
+          userId: reader.user_id,
+          displayName: reader.display_name ?? 'User',
+          avatarUrl,
+          readAt: Number(reader.last_read_at),
+        }
+      }),
+    )
+    return c.json({ readers })
+  })
+
+  /* ------------------------------------------------ View-once consumption */
+  app.post('/api/messages/:id/viewed', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const row = await getMessageRow(db, c.req.param('id'))
+    if (!row) return c.json({ error: 'Message not found.' }, 404)
+    const membership = await getMembership(db, row.chat_id, session.user.id)
+    if (!membership || membership.chat.kind === FCHAT_KIND)
+      return c.json({ error: 'Message not found.' }, 404)
+    if (!row.view_once)
+      return c.json({ error: 'This is not a view-once message.' }, 400)
+    if (row.sender_id === session.user.id)
+      return c.json({ error: 'The sender cannot consume a view-once message.' }, 403)
+    if (row.deleted_at !== null || row.viewed_at !== null)
+      return c.json({ error: 'This message has already been viewed.' }, 410)
+    const now = Date.now()
+    await db.run(
+      'UPDATE messages SET viewed_at = $1 WHERE id = $2 AND viewed_at IS NULL',
+      [now, row.id],
+    )
+    await deleteMessageById(core, row.id, row.chat_id, now)
+    await ctx.notifyChat(row.chat_id, {
+      type: 'message.deleted',
+      chatId: row.chat_id,
+      messageId: row.id,
+      viewOnce: true,
+    })
+    return c.json({ ok: true, viewedAt: now })
+  })
+
+  /* ------------------------------------------------ Link previews (SSRF-safe) */
+  app.post('/api/links/preview', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const blocked = ctx.limited(c, `preview:${session.user.id}`, 30, 60_000)
+    if (blocked) return blocked
+    const body = parseBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['url']) || typeof body.url !== 'string')
+      return c.json({ error: 'Send a URL.' }, 400)
+    const parsed = validatePreviewUrl(body.url.trim())
+    if (!parsed)
+      return c.json({ error: 'This URL cannot be previewed.' }, 400)
+    const preview = await fetchLinkPreview(parsed.toString())
+    return c.json(
+      preview ?? {
+        url: parsed.toString(),
+        title: null,
+        description: null,
+        imageUrl: null,
+        siteName: null,
+      },
+    )
+  })
+
+  /* ------------------------------------------------ Channel / group view counters */
+  app.post('/api/chats/:id/messages/views', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const chatId = c.req.param('id')
+    const membership = await getMembership(db, chatId, session.user.id)
+    if (!membership || membership.chat.kind === FCHAT_KIND)
+      return c.json({ error: 'Chat not found.' }, 404)
+    const body = parseBody(await c.req.json().catch(() => null))
+    if (!body || !onlyKeys(body, ['messageIds']))
+      return c.json({ error: 'Send message ids.' }, 400)
+    const ids = readIdList(body.messageIds, 100)
+    if (!ids || ids.length === 0)
+      return c.json({ error: 'Send 1 to 100 message ids.' }, 400)
+    const now = Date.now()
+    const valid = await db.query<{ id: string }>(
+      `SELECT id FROM messages
+       WHERE chat_id = $1 AND id = ANY($2) AND deleted_at IS NULL`,
+      [chatId, ids],
+    )
+    for (const msg of valid) {
+      const inserted = await db.run(
+        `INSERT INTO message_views (message_id, user_id, viewed_at)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+        [msg.id, session.user.id, now],
+      )
+      if (inserted > 0) {
+        await db.run(
+          'UPDATE messages SET views_count = views_count + 1 WHERE id = $1',
+          [msg.id],
+        )
+      }
+    }
+    const countRows = await db.query<{ id: string; views_count: number }>(
+      'SELECT id, views_count FROM messages WHERE chat_id = $1 AND id = ANY($2)',
+      [chatId, ids],
+    )
+    const views: Record<string, number> = {}
+    for (const row of countRows) views[row.id] = Number(row.views_count ?? 0)
+    return c.json({ views })
+  })
+
+  /* ------------------------------------------------ Event sync cursor */
+  app.get('/api/sync', async (c) => {
+    const session = await ctx.account(c, true)
+    if (session instanceof Response) return session
+    const sinceRaw = c.req.query('since') ?? '0'
+    const since = Number(sinceRaw)
+    if (!Number.isSafeInteger(since) || since < 0)
+      return c.json({ error: 'since must be a non-negative integer.' }, 400)
+    const bounds = await db.one<{
+      min_seq: string | number | null
+      max_seq: string | number | null
+    }>(
+      'SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq FROM user_events WHERE user_id = $1',
+      [session.user.id],
+    )
+    const minSeq = bounds?.min_seq != null ? Number(bounds.min_seq) : null
+    const maxSeq = bounds?.max_seq != null ? Number(bounds.max_seq) : null
+    const fullResetRequired =
+      since > 0 && minSeq !== null && minSeq > since + 1
+    const rows = await db.query<{ seq: string | number; event: string }>(
+      `SELECT seq, event FROM user_events
+       WHERE user_id = $1 AND seq > $2
+       ORDER BY seq ASC LIMIT 500`,
+      [session.user.id, since],
+    )
+    const events = rows.map((row) => {
+      let parsed: Record<string, unknown> = {}
+      try {
+        parsed = JSON.parse(row.event) as Record<string, unknown>
+      } catch {
+        parsed = {}
+      }
+      return { seq: Number(row.seq), ...parsed }
+    })
+    return c.json({
+      seq: maxSeq ?? since,
+      events,
+      fullResetRequired,
+    })
+  })
+
+  void getHydratedMessage
 }
 
 export { MESSAGE_COLUMNS }

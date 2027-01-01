@@ -16,13 +16,56 @@ const MENTION_PATTERN = /(?:^|[^\w@])@([a-z][a-z0-9_]{2,31})/gi
 const HASHTAG_PATTERN = /(?:^|[^\w#])#([\p{L}\p{N}_]{1,64})/gu
 const URL_PATTERN = /https?:\/\/[^\s<>"']+/i
 
-const PRIVATE_HOSTS = /^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.|\[::1\]|::1$)/i
-
-function isPrivateHost(hostname: string): boolean {
-  if (PRIVATE_HOSTS.test(hostname)) return true
-  const match = /^172\.(\d+)\./.exec(hostname)
-  if (match && Number(match[1]) >= 16 && Number(match[1]) <= 31) return true
+function isPrivateIpv4(host: string): boolean {
+  const parts = host.split('.')
+  if (parts.length !== 4) return false
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN))
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false
+  const [a, b] = nums as [number, number, number, number]
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
   return false
+}
+
+export function isPrivateHost(rawHostname: string): boolean {
+  const host = rawHostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '')
+  if (!host) return true
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true
+  }
+  if (isPrivateIpv4(host)) return true
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1') return true
+    if (/^(fc|fd|fe8|fe9|fea|feb)/i.test(host)) return true
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(host)
+    if (mapped?.[1] && isPrivateIpv4(mapped[1])) return true
+  }
+  return false
+}
+
+export function validatePreviewUrl(rawUrl: string): URL | null {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  if (parsed.username || parsed.password) return null
+  if (isPrivateHost(parsed.hostname)) return null
+  return parsed
 }
 
 function decodeEntities(text: string): string {
@@ -53,20 +96,62 @@ function meta(html: string, property: string): string | null {
   return null
 }
 
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  const body = response.body
+  if (!body) return (await response.text()).slice(0, maxBytes)
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let total = 0
+  let out = ''
+  try {
+    while (total < maxBytes) {
+      const { value, done } = await reader.read()
+      if (done || !value) break
+      const slice =
+        total + value.byteLength > maxBytes
+          ? value.subarray(0, maxBytes - total)
+          : value
+      out += decoder.decode(slice, { stream: true })
+      total += slice.byteLength
+    }
+    out += decoder.decode()
+  } finally {
+    await reader.cancel().catch(() => undefined)
+  }
+  return out
+}
+
 export async function fetchLinkPreview(url: string): Promise<LinkPreview | null> {
   try {
-    const parsed = new URL(url)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
-    if (isPrivateHost(parsed.hostname)) return null
-    const response = await fetch(parsed.toString(), {
-      signal: AbortSignal.timeout(4000),
-      redirect: 'follow',
-      headers: { 'User-Agent': 'FChatLinkPreview/1.0' },
-    })
-    if (!response.ok) return null
+    let current = validatePreviewUrl(url)
+    if (!current) return null
+    let response: Response | null = null
+    for (let hop = 0; hop <= 3; hop += 1) {
+      response = await fetch(current.toString(), {
+        signal: AbortSignal.timeout(4000),
+        redirect: 'manual',
+        headers: { 'User-Agent': 'FChatLinkPreview/1.0' },
+      })
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location')
+        if (!location || hop === 3) return null
+        let nextUrl: URL
+        try {
+          nextUrl = new URL(location, current)
+        } catch {
+          return null
+        }
+        const validated = validatePreviewUrl(nextUrl.toString())
+        if (!validated) return null
+        current = validated
+        continue
+      }
+      break
+    }
+    if (!response || !response.ok) return null
     const type = response.headers.get('content-type') ?? ''
-    if (!type.includes('text/html')) return null
-    const html = (await response.text()).slice(0, 60_000)
+    if (!type.toLowerCase().includes('text/html')) return null
+    const html = await readBoundedText(response, 80_000)
     const title =
       meta(html, 'og:title') ??
       (() => {
@@ -75,19 +160,21 @@ export async function fetchLinkPreview(url: string): Promise<LinkPreview | null>
       })()
     const description =
       meta(html, 'og:description') ?? meta(html, 'description')
-    const siteName = meta(html, 'og:site_name') ?? parsed.hostname
+    const siteName = meta(html, 'og:site_name') ?? current.hostname
     let imageUrl = meta(html, 'og:image')
     if (imageUrl) {
       try {
-        imageUrl = new URL(imageUrl, parsed).toString()
+        const resolved = new URL(imageUrl, current)
+        imageUrl = validatePreviewUrl(resolved.toString())
+          ? resolved.toString()
+          : null
       } catch {
         imageUrl = null
       }
-      if (imageUrl && !/^https?:\/\//i.test(imageUrl)) imageUrl = null
     }
     if (!title && !description) return null
     return {
-      url: parsed.toString(),
+      url: current.toString(),
       title,
       description,
       imageUrl,
