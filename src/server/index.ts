@@ -1,1 +1,1 @@
-__INDEX__
+__PLACEHOLDER__
