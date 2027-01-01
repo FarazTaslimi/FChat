@@ -1,1 +1,1 @@
-__TESTS__
+__PLACEHOLDER__
